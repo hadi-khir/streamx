@@ -5,6 +5,9 @@ import { connections, hiddenTitles, users } from '$lib/server/db/schema';
 import { listConnections } from '$lib/server/connections';
 import { authenticate, validateServerUrl } from '$lib/server/xtream';
 import { LANGUAGES } from '$lib/languages';
+import { defaultFolder, libraryFolder, prepareFolder, setLibraryFolder } from '$lib/server/library';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -12,6 +15,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	return {
 		setup: url.searchParams.has('setup'),
 		language: user.language,
+		downloadFolder: libraryFolder(user.id),
+		defaultFolder: defaultFolder(),
 		connections: listConnections(user.id).map((c) => ({
 			id: c.id,
 			name: c.name,
@@ -90,6 +95,23 @@ export const actions: Actions = {
 		if (!(language in LANGUAGES)) return fail(400, { error: 'Unknown language' });
 		db.update(users).set({ language }).where(eq(users.id, locals.user!.id)).run();
 		return { success: `Search now shows ${LANGUAGES[language]} first` };
+	},
+
+	setFolder: async ({ locals, request }) => {
+		const form = await request.formData();
+		const typed = String(form.get('folder') ?? '').trim();
+		if (!typed) {
+			setLibraryFolder(locals.user!.id, null);
+			return { folderSuccess: `Downloads go to ${defaultFolder()}.` };
+		}
+		const expanded = typed === '~' || typed.startsWith('~/') ? join(homedir(), typed.slice(1)) : typed;
+		// The server's working folder means nothing to the person typing
+		if (!isAbsolute(expanded)) return fail(400, { folderError: 'Give the full path to a folder, starting from the top.' });
+		const folder = resolve(expanded);
+		const problem = prepareFolder(folder);
+		if (problem) return fail(400, { folderError: problem });
+		setLibraryFolder(locals.user!.id, folder);
+		return { folderSuccess: `Downloads now go to ${folder}. Anything in the old folder stays there.` };
 	},
 
 	restoreHidden: async ({ locals, request }) => {

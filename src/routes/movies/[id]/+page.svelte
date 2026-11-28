@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { downloadUrl } from '$lib/download';
+	import { requestDownload } from '$lib/library';
 	import Billboard from '$lib/components/Billboard.svelte';
 	import MediaCard from '$lib/components/MediaCard.svelte';
 	import VersionPicker from '$lib/components/VersionPicker.svelte';
@@ -22,15 +22,26 @@
 		return `/watch/movie/${data.streamId}?${q}`;
 	});
 
-	const saveUrl = $derived(
-		downloadUrl({
-			connId: data.connId,
-			type: 'movie',
+	let downloading = $state(false);
+	let notice = $state<{ message: string; failed: boolean } | null>(null);
+
+	/** Saves the film into the library folder; the Downloads page follows it. */
+	async function download() {
+		downloading = true;
+		const result = await requestDownload({
+			kind: 'movie',
+			connectionId: data.connId,
 			streamId: data.streamId,
+			name: data.name,
 			ext: data.ext,
-			name: data.name
-		})
-	);
+			year: data.year,
+			poster: data.poster
+		});
+		downloading = false;
+		notice = result.ok
+			? { message: 'Downloading. It pauses while you watch on the same login, then carries on.', failed: false }
+			: { message: result.message, failed: true };
+	}
 
 	const resumePct = $derived(
 		data.progress && data.progress.duration > 0
@@ -96,15 +107,27 @@
 			<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
 		{/if}
 	</button>
-	<a href={saveUrl} download class="btn-round" title="Download for offline viewing" aria-label="Download for offline viewing">
+	<button
+		onclick={download}
+		disabled={downloading}
+		class="btn-round disabled:opacity-50"
+		title="Download for offline viewing"
+		aria-label="Download for offline viewing"
+	>
 		<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
 			<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
 		</svg>
-	</a>
+	</button>
 	<VersionPicker versions={data.versions} current={data.streamId} href={(id) => `/movies/${id}?conn=${data.connId}`} />
 </Billboard>
 
 <div class="gutter relative z-10 mt-4 pb-20">
+	{#if notice}
+		<p class="mb-6 text-sm {notice.failed ? 'text-red-300' : 'text-zinc-400'}" role="status">
+			{notice.message}
+			{#if !notice.failed}<a href="/downloads" class="text-accent hover:underline">See Downloads</a>{/if}
+		</p>
+	{/if}
 	{#if resuming}
 		<div class="mb-6 flex max-w-md items-center gap-3">
 			<div class="h-[3px] flex-1 rounded-full bg-zinc-700">

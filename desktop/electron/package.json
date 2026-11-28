@@ -24,7 +24,8 @@
 			"output": "../dist"
 		},
 		"files": [
-			"main.cjs"
+			"main.cjs",
+			"preload.cjs"
 		],
 		"extraResources": [
 			{ "from": "stage", "to": ".", "filter": ["bin/**/*", "server/**/*", "icon.png"] }

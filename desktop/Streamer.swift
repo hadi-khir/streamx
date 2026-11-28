@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		// Up-next autoplay and resume shouldn't wait on a click
 		config.mediaTypesRequiringUserActionForPlayback = []
 		config.userContentController.add(self, name: "painted")
+		config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chooseFolder")
 		config.userContentController.addUserScript(
 			WKUserScript(source: firstPaintScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
 		)
@@ -301,6 +302,27 @@ extension AppDelegate: WKNavigationDelegate {
 extension AppDelegate: WKScriptMessageHandler {
 	func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
 		revealPage()
+	}
+}
+
+/** Settings asks for a downloads folder; only the app can show the system's picker. */
+extension AppDelegate: WKScriptMessageHandlerWithReply {
+	func userContentController(
+		_ controller: WKUserContentController,
+		didReceive message: WKScriptMessage,
+		replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
+	) {
+		guard message.frameInfo.securityOrigin.host == siteURL.host else { return replyHandler(nil, nil) }
+		let panel = NSOpenPanel()
+		panel.canChooseDirectories = true
+		panel.canChooseFiles = false
+		panel.canCreateDirectories = true
+		panel.prompt = "Use This Folder"
+		panel.message = "Choose where Streamer saves downloads"
+		if let current = message.body as? String { panel.directoryURL = URL(fileURLWithPath: current) }
+		panel.beginSheetModal(for: window) { result in
+			replyHandler(result == .OK ? panel.url?.path : nil, nil)
+		}
 	}
 }
 

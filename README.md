@@ -11,6 +11,13 @@ Successor to [iptv-player](https://github.com/hadi-khir/iptv-player).
 - **Continue watching** — resume positions sync server-side and surface on the home screen
 - **Favorites & history** — per user, across multiple provider connections
 - **Search** — one query across live channels, movies, and series
+- **Offline downloads** — movies, episodes, seasons or whole series download into one folder
+  (`~/Movies/Streamer` on a Mac, `~/Videos/Streamer` elsewhere, changeable in Settings), as
+  `Movies/Title/Title.mkv` and `TV Shows/Show/Season 1/S01E01 - Title.mkv` with posters. The
+  Downloads page lists every video in that folder, including ones you add yourself, and plays
+  them with no connection. Archives there are listed for you to unzip. Downloads go one at a
+  time, prefer a login nobody's watching on, pause while you watch on a shared one, and resume
+  where they stopped.
 - **Multi-user** — session-based auth (argon2 + httpOnly cookies), each user brings their own connections
 - **Credential-safe streaming** — all streams proxy through the backend; provider URLs and
   passwords never reach the browser. HLS playlists are rewritten on the fly, VOD supports

@@ -3,7 +3,7 @@
 	import FallbackImage from '$lib/components/FallbackImage.svelte';
 	import { tmdbFallback } from '$lib/images';
 	import { episodeWatchUrl, type EpisodeLink } from '$lib/episodes';
-	import { downloadUrl } from '$lib/download';
+	import { requestDownload, type DownloadBody } from '$lib/library';
 	import Billboard from '$lib/components/Billboard.svelte';
 	import MediaCard from '$lib/components/MediaCard.svelte';
 	import TitleCard from '$lib/components/TitleCard.svelte';
@@ -34,61 +34,25 @@
 		);
 	}
 
-	function episodeDownloadUrl(ep: EpisodeLink): string {
-		return downloadUrl({
-			connId: data.connId,
-			type: 'series',
-			streamId: ep.id,
-			ext: ep.ext,
-			name: `${data.name} - ${ep.title}`
-		});
+	let downloading = $state(false);
+	let notice = $state<{ message: string; failed: boolean } | null>(null);
+
+	/** Saves episodes into the library folder; the Downloads page follows them. */
+	async function download(what: string, request: DownloadBody) {
+		if (downloading) return;
+		downloading = true;
+		const result = await requestDownload({ ...request, poster: data.poster });
+		downloading = false;
+		notice = result.ok
+			? { message: `${what} is downloading. It pauses while you watch on the same login, then carries on.`, failed: false }
+			: { message: result.message, failed: true };
 	}
 
-	let seasonDownload = $state<{ busy: 'season' | 'series' | null; message: string; failed: boolean }>({ busy: null, message: '', failed: false });
-
-	function bytes(n: number): string {
-		return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`;
-	}
-
-	/** Measures the season (or every season) on the server first, so the browser starts with a real size. */
-	async function downloadSeason(whole = false) {
-		if (seasonDownload.busy) return;
-		const what = whole ? 'series' : 'season';
-		seasonDownload = {
-			busy: what,
-			message: whole ? 'Getting the series ready. A long show can take a few minutes…' : 'Getting the season ready…',
-			failed: false
-		};
-		const res = await fetch('/api/season-download', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ connectionId: data.connId, seriesId: data.seriesId, season: whole ? null : selectedSeason })
-		}).catch(() => null);
-		const result = await res?.json().catch(() => null);
-		if (!result?.ok) {
-			const message =
-				result?.reason === 'busy'
-					? "Your provider's login is in use. Stop watching, or wait for the other download to finish, then try again."
-					: `Couldn't reach this ${what} on the provider. Try again in a moment.`;
-			seasonDownload = { busy: null, message, failed: true };
-			return;
-		}
-		const link = document.createElement('a');
-		link.href = `/api/season-download/${result.token}`;
-		link.download = '';
-		document.body.append(link);
-		link.click();
-		link.remove();
-		const missing = result.skipped ? ` ${result.skipped} unavailable on the provider, so left out.` : '';
-		const sharing = result.sharesLogin
-			? ' It shares your login, so it pauses whenever you watch and then carries on.'
-			: ' It uses your other login, so you can keep watching.';
-		seasonDownload = {
-			busy: null,
-			message: `Downloading ${result.episodes} episode${result.episodes === 1 ? '' : 's'}, ${bytes(result.bytes)}.${missing}${sharing}`,
-			failed: false
-		};
-	}
+	const downloadSeries = () => download(showName, { kind: 'series', connectionId: data.connId, seriesId: data.seriesId });
+	const downloadSeason = () =>
+		download(`Season ${selectedSeason}`, { kind: 'season', connectionId: data.connId, seriesId: data.seriesId, season: selectedSeason });
+	const downloadEpisode = (ep: { id: number; num: number }) =>
+		download(`Episode ${ep.num}`, { kind: 'episode', connectionId: data.connId, seriesId: data.seriesId, episodeId: ep.id });
 
 	/** Jump to a random episode across every season. */
 	function playRandomEpisode() {
@@ -175,10 +139,10 @@
 	{/if}
 	{#if data.seasons.length > 1}
 		<button
-			onclick={() => downloadSeason(true)}
-			disabled={!!seasonDownload.busy}
+			onclick={downloadSeries}
+			disabled={downloading}
 			class="btn-round disabled:opacity-50"
-			title="Download the whole series as one file"
+			title="Download every season"
 			aria-label="Download the whole series"
 		>
 			<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -219,20 +183,23 @@
 			{/if}
 			{#if data.seasons.length}
 				<button
-					onclick={() => downloadSeason()}
-					disabled={!!seasonDownload.busy}
+					onclick={downloadSeason}
+					disabled={downloading}
 					class="ml-auto flex shrink-0 items-center gap-2 rounded-full border border-white/15 px-3 py-2 text-sm text-zinc-200 transition-colors hover:border-accent hover:text-accent disabled:opacity-50 sm:ml-0"
-					title="Download every episode of this season as one file"
+					title="Download every episode of this season"
 				>
 					<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
 						<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
 					</svg>
-					<span class="hidden sm:inline">{seasonDownload.busy === 'season' ? 'Preparing…' : 'Download season'}</span>
+					<span class="hidden sm:inline">Download season</span>
 				</button>
 			{/if}
 		</div>
-		{#if seasonDownload.message}
-			<p class="my-3 text-sm {seasonDownload.failed ? 'text-red-300' : 'text-zinc-400'}" role="status">{seasonDownload.message}</p>
+		{#if notice}
+			<p class="my-3 text-sm {notice.failed ? 'text-red-300' : 'text-zinc-400'}" role="status">
+				{notice.message}
+				{#if !notice.failed}<a href="/downloads" class="text-accent hover:underline">See Downloads</a>{/if}
+			</p>
 		{/if}
 
 		{#if data.seasons.length === 0}
@@ -293,17 +260,17 @@
 								{/if}
 							</div>
 						</a>
-						<a
-							href={episodeDownloadUrl(ep)}
-							download
-							class="shrink-0 rounded-full p-2 text-zinc-500 transition-colors hover:bg-surface-800 hover:text-white"
+						<button
+							onclick={() => downloadEpisode(ep)}
+							disabled={downloading}
+							class="shrink-0 rounded-full p-2 text-zinc-500 transition-colors hover:bg-surface-800 hover:text-white disabled:opacity-50"
 							title="Download this episode"
 							aria-label="Download episode {ep.num}"
 						>
 							<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
 								<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
 							</svg>
-						</a>
+						</button>
 					</li>
 				{/each}
 			</ol>

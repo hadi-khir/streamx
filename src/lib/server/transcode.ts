@@ -21,6 +21,9 @@ export interface ProbeResult {
 }
 
 const probes = new Map<string, { data: ProbeResult; time: number }>();
+
+/** ffmpeg refuses network options for a file on disk */
+const remote = (source: string) => /^https?:\/\//i.test(source);
 const PROBE_TTL = 6 * 60 * 60 * 1000;
 
 export async function probe(source: string, cacheKey: string): Promise<ProbeResult> {
@@ -30,7 +33,7 @@ export async function probe(source: string, cacheKey: string): Promise<ProbeResu
 	const out = await new Promise<string>((resolve, reject) => {
 		const proc = spawn('ffprobe', [
 			'-v', 'error',
-			'-user_agent', UA,
+			...(remote(source) ? ['-user_agent', UA] : []),
 			'-show_entries', 'format=duration:stream=index,codec_type,codec_name:stream_tags=language,title',
 			'-of', 'json',
 			source
@@ -69,6 +72,9 @@ export async function probe(source: string, cacheKey: string): Promise<ProbeResu
 // starts a fresh ffmpeg, and if the previous one is still draining the
 // provider refuses the new one — so each connection runs one at a time.
 const running = new Map<number, ChildProcess>();
+
+/** Where files from the offline library re-encode: no login, but still one at a time */
+export const LIBRARY_SLOT = 0;
 
 // Titles that needed the audio fix. Episodes of one show share an encode, so
 // the next episode starts on the compatible stream instead of rediscovering it.
@@ -114,9 +120,7 @@ export function transcodeAudio(
 	const args = [
 		'-hide_banner',
 		'-loglevel', 'error',
-		'-user_agent', UA,
-		'-reconnect', '1',
-		'-reconnect_delay_max', '5',
+		...(remote(source) ? ['-user_agent', UA, '-reconnect', '1', '-reconnect_delay_max', '5'] : []),
 		...(opts.live ? ['-reconnect_streamed', '1'] : []),
 		// Copied video has to start on the keyframe before `start`. Left accurate, the
 		// audio is cut at `start` and its first frame stretched to cover the difference.

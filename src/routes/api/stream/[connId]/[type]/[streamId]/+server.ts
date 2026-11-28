@@ -1,7 +1,7 @@
 import { error } from '@sveltejs/kit';
 import { requireConnectionApi } from '$lib/server/connections';
 import { buildStreamUrl } from '$lib/server/xtream';
-import { notePlayback, yieldForPlayback } from '$lib/server/season-download';
+import { notePlayback, yieldForPlayback } from '$lib/server/downloads';
 import { releaseTranscode } from '$lib/server/transcode';
 import type { RequestHandler } from './$types';
 
@@ -24,25 +24,6 @@ async function openStream(url: string, headers: Record<string, string>): Promise
 	}
 }
 
-/** Turn a provider title into something a filesystem will accept. */
-function attachmentHeader(rawName: string, ext: string): string {
-	const base =
-		rawName
-			.replace(/[\\/:*?"<>|]/g, ' ')
-			.replace(/[\u0000-\u001f\u007f]/g, '')
-			.replace(/\s+/g, ' ')
-			.trim()
-			.slice(0, 120) || 'video';
-	const filename = `${base}.${ext}`;
-	const ascii = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '');
-	// RFC 5987 leaves ' ( ) ! * out of attr-char, and encodeURIComponent keeps them
-	const utf8 = encodeURIComponent(filename).replace(
-		/['()!*]/g,
-		(ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
-	);
-	return `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`;
-}
-
 /**
  * Proxies streams through the backend so provider credentials never reach the
  * browser. Rewrites m3u8 playlists so segments and sub-playlists also route
@@ -57,13 +38,6 @@ export const GET: RequestHandler = async ({ params, url, request, locals }) => {
 
 	const ext = url.searchParams.get('ext') ?? 'm3u8';
 	if (!/^[a-zA-Z0-9]{1,10}$/.test(ext)) error(400, 'Invalid extension');
-
-	// Saving to the device: VOD only, and never a playlist — an .m3u8 file on
-	// its own plays nothing offline.
-	const download = url.searchParams.get('download') === '1';
-	if (download && (type === 'live' || ext === 'm3u8')) {
-		error(400, 'Only movies and episodes can be downloaded');
-	}
 
 	const proxyBase = `/api/stream/${conn.id}/${type}/${streamId}`;
 
@@ -126,9 +100,9 @@ export const GET: RequestHandler = async ({ params, url, request, locals }) => {
 		return new Response(upstream.body, { headers });
 	}
 
-	// A season download sharing this login steps aside
+	// A download sharing this login steps aside
 	await yieldForPlayback(conn.id);
-	if (!download) await releaseTranscode(conn.id);
+	await releaseTranscode(conn.id);
 
 	// Main stream request
 	const streamUrl = buildStreamUrl(
@@ -176,12 +150,5 @@ export const GET: RequestHandler = async ({ params, url, request, locals }) => {
 		const val = upstream.headers.get(h);
 		if (val) headers.set(h, val);
 	}
-	if (download) {
-		headers.set('Content-Disposition', attachmentHeader(url.searchParams.get('name') ?? '', ext));
-		// Providers label VOD inconsistently; a generic type keeps the browser
-		// from trying to render the file instead of saving it.
-		if (!headers.get('content-type')) headers.set('Content-Type', 'application/octet-stream');
-	}
-
 	return new Response(upstream.body, { status: upstream.status, headers });
 };

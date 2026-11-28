@@ -1,6 +1,6 @@
 // The Windows and Linux app: runs the site on this machine and shows it in a window.
 // On a Mac, Streamer.swift does the same job with the system's WebKit.
-const { app, BrowserWindow, Menu, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const { mkdirSync, openSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -90,7 +90,8 @@ function createWindow() {
 		backgroundColor: INK,
 		autoHideMenuBar: true,
 		// Windows takes the icon from the app itself
-		icon: process.platform === 'linux' ? join(process.resourcesPath, 'icon.png') : undefined
+		icon: process.platform === 'linux' ? join(process.resourcesPath, 'icon.png') : undefined,
+		webPreferences: { preload: join(__dirname, 'preload.cjs') }
 	});
 	Menu.setApplicationMenu(buildMenu());
 	showLaunchPage();
@@ -112,6 +113,18 @@ function createWindow() {
 		if (isMainFrame && code !== -3) showErrorPage();
 	});
 	contents.on('render-process-gone', () => reload());
+
+	// Settings asks for a downloads folder; only the app can show the system's picker
+	ipcMain.handle('choose-folder', async (event, current) => {
+		if (!event.senderFrame?.url.startsWith(SITE)) return null;
+		const result = await dialog.showOpenDialog(win, {
+			title: 'Choose where Streamer saves downloads',
+			buttonLabel: 'Use this folder',
+			defaultPath: typeof current === 'string' ? current : undefined,
+			properties: ['openDirectory', 'createDirectory']
+		});
+		return result.canceled ? null : result.filePaths[0];
+	});
 
 	// Electron asks where to save; movies take a while, so the taskbar shows how far along they are
 	session.defaultSession.on('will-download', (_event, item) => {

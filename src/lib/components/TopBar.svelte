@@ -16,7 +16,8 @@
 		{ href: '/series', label: 'TV Shows' },
 		{ href: '/movies', label: 'Movies' },
 		{ href: '/live', label: 'Live TV' },
-		{ href: '/favorites', label: 'Watchlist' }
+		{ href: '/favorites', label: 'Watchlist' },
+		{ href: '/downloads', label: 'Downloads' }
 	];
 
 	const active = $derived((href: string) =>

@@ -7,6 +7,8 @@ export const users = sqliteTable('users', {
 	activeConnectionId: integer('active_connection_id'),
 	/** Which copy of a title to show first when a provider lists several */
 	language: text('language').notNull().default('en'),
+	/** Where downloads are saved and the offline library is read from; null is the system's video folder */
+	downloadFolder: text('download_folder'),
 	createdAt: integer('created_at')
 		.notNull()
 		.$defaultFn(() => Date.now())

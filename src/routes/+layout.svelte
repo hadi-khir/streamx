@@ -29,7 +29,7 @@
 			!document.startViewTransition ||
 			nav.type === 'popstate' ||
 			paths[0] === paths[1] ||
-			paths.some((path) => path?.startsWith('/watch/'))
+			paths.some((path) => path?.startsWith('/watch/') || path === '/downloads/watch')
 		) {
 			return;
 		}
@@ -45,7 +45,7 @@
 
 	// The player brings its own header (back, title, favorite) and wants the
 	// whole viewport, so the floating bar steps aside there.
-	const immersive = $derived(page.url.pathname.startsWith('/watch/'));
+	const immersive = $derived(page.url.pathname.startsWith('/watch/') || page.url.pathname === '/downloads/watch');
 	// Billboard pages run their artwork up under the transparent bar
 	const underBar = $derived(
 		page.url.pathname === '/' || /^\/(movies|series)\/[^/]+/.test(page.url.pathname)

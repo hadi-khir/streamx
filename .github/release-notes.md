@@ -12,5 +12,8 @@ can't check the app, open System Settings → Privacy & Security and choose Open
 **Linux**: install the `.deb` with `sudo apt install ./streamer_…_amd64.deb`, or make the
 `.AppImage` executable and run it. On Ubuntu 24.04 and later, use the `.deb`.
 
+Downloads save to `~/Movies/Streamer` on a Mac and `~/Videos/Streamer` on Windows and Linux,
+and play from the Downloads page with no connection. Choose another folder in Settings.
+
 Titles with AC-3 or DTS audio need ffmpeg to play with sound: `brew install ffmpeg` on a
 Mac, `winget install ffmpeg` on Windows, `sudo apt install ffmpeg` on Linux.

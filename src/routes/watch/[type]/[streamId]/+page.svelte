@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import VideoPlayer from '$lib/components/VideoPlayer.svelte';
 	import { episodeWatchUrl } from '$lib/episodes';
-	import { downloadUrl } from '$lib/download';
+	import { requestDownload, type DownloadBody } from '$lib/library';
 	import { displayName } from '$lib/titles';
 
 	let { data } = $props();
@@ -15,18 +15,25 @@
 
 	const nowPlaying = $derived(data.epg.find((e) => e.now));
 
-	// Live has nothing to save; VOD can go to the device for offline viewing
-	const saveUrl = $derived(
-		data.type === 'live'
-			? null
-			: downloadUrl({
-					connId: data.connectionId,
-					type: data.type,
-					streamId: data.streamId,
-					ext: data.ext,
-					name: data.name
-				})
+	// Live has nothing to save; films and episodes can go to the library for offline viewing
+	const saveRequest = $derived<DownloadBody | null>(
+		data.type === 'movie'
+			? { kind: 'movie', connectionId: data.connectionId, streamId: data.streamId, name: data.name, ext: data.ext, poster: data.icon }
+			: data.type === 'series' && data.seriesId
+				? { kind: 'episode', connectionId: data.connectionId, seriesId: data.seriesId, episodeId: data.streamId, poster: data.seriesPoster }
+				: null
 	);
+	let saved = $state<'idle' | 'busy' | 'done' | 'failed'>('idle');
+	$effect(() => {
+		data.streamId;
+		saved = 'idle';
+	});
+
+	async function save() {
+		if (!saveRequest || saved === 'busy') return;
+		saved = 'busy';
+		saved = (await requestDownload(saveRequest)).ok ? 'done' : 'failed';
+	}
 
 	const next = $derived(data.nextEpisode);
 	const nextUp = $derived(
@@ -139,18 +146,23 @@
 			</svg>
 		</button>
 	{/if}
-	{#if saveUrl}
-		<a
-			href={saveUrl}
-			download
-			class="rounded-full p-2 text-white transition-colors hover:text-zinc-300"
-			title="Download for offline viewing"
-			aria-label="Download for offline viewing"
+	{#if saveRequest}
+		{@const label =
+			saved === 'done' ? 'Downloading: see Downloads' : saved === 'failed' ? "Couldn't start the download. Try again" : 'Download for offline viewing'}
+		<button
+			onclick={save}
+			class="rounded-full p-2 transition-colors {saved === 'done' ? 'text-accent' : saved === 'failed' ? 'text-red-300' : 'text-white hover:text-zinc-300'}"
+			title={label}
+			aria-label={label}
 		>
-			<svg class="h-6 w-6" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
-				<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
-			</svg>
-		</a>
+			{#if saved === 'done'}
+				<svg class="h-6 w-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>
+			{:else}
+				<svg class="h-6 w-6" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+					<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
+				</svg>
+			{/if}
+		</button>
 	{/if}
 	{#if data.type === 'live' || data.type === 'movie'}
 		<button

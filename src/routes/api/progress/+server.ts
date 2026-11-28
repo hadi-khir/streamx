@@ -3,7 +3,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '$lib/server/db';
 import { connections, watchProgress } from '$lib/server/db/schema';
 import { getConnection, requireConnectionApi } from '$lib/server/connections';
-import { notePlayback } from '$lib/server/season-download';
+import { notePlayback } from '$lib/server/downloads';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async ({ request, locals }) => {

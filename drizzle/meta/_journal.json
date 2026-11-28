@@ -43,6 +43,13 @@
       "when": 1793967804232,
       "tag": "0005_user_language",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1795788008653,
+      "tag": "0006_download_folder",
+      "breakpoints": true
     }
   ]
 }

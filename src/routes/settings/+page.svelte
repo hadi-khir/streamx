@@ -1,10 +1,31 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { enhance } from '$app/forms';
 	import { displayName } from '$lib/titles';
 	import { LANGUAGES } from '$lib/languages';
+	import { folderPicker } from '$lib/desktop';
 
 	let { data, form } = $props();
 	let testing = $state(false);
+
+	let folderForm: HTMLFormElement | undefined = $state();
+	let folderInput = $state('');
+	$effect(() => {
+		folderInput = data.downloadFolder;
+	});
+	// The desktop apps have a real folder picker; a browser only gets the path field
+	let pickFolder = $state<ReturnType<typeof folderPicker>>(null);
+	onMount(() => {
+		pickFolder = folderPicker();
+	});
+
+	async function choose() {
+		const picked = await pickFolder?.(data.downloadFolder);
+		if (!picked) return;
+		folderInput = picked;
+		// After the field takes the new value
+		queueMicrotask(() => folderForm?.requestSubmit());
+	}
 </script>
 
 <svelte:head><title>Settings — Streamer</title></svelte:head>
@@ -158,6 +179,47 @@
 				{/each}
 			</select>
 		</form>
+	</section>
+
+	<section id="downloads" class="mt-10 scroll-mt-20">
+		<h2 class="font-sans text-sm font-semibold tracking-wide text-zinc-400 uppercase">Downloads</h2>
+		<p class="mt-2 text-sm text-zinc-500">
+			Downloads are saved in this folder, and the Downloads page lists every video in it, including ones you put there yourself.
+		</p>
+		<form
+			bind:this={folderForm}
+			method="POST"
+			action="?/setFolder"
+			use:enhance={() => ({ update }) => update({ reset: false })}
+			class="mt-3 flex flex-wrap gap-2"
+		>
+			<input
+				name="folder"
+				bind:value={folderInput}
+				aria-label="Downloads folder"
+				spellcheck="false"
+				class="min-w-0 flex-1 rounded-xl border border-surface-700 bg-surface-900 px-4 py-2.5 text-sm text-zinc-200 outline-none focus:border-accent"
+			/>
+			{#if pickFolder}
+				<button type="button" onclick={choose} class="rounded-xl border border-surface-700 px-4 py-2.5 text-sm text-zinc-200 transition-colors hover:border-accent hover:text-accent">
+					Choose…
+				</button>
+			{/if}
+			{#if folderInput.trim() !== data.downloadFolder}
+				<button class="rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-on-accent transition-colors hover:bg-accent-hover">Save</button>
+			{/if}
+		</form>
+		{#if form?.folderError}
+			<p class="mt-2 text-sm text-red-400">{form.folderError}</p>
+		{:else if form?.folderSuccess}
+			<p class="mt-2 text-sm text-emerald-400">{form.folderSuccess}</p>
+		{/if}
+		{#if data.downloadFolder !== data.defaultFolder}
+			<form method="POST" action="?/setFolder" use:enhance={() => ({ update }) => update({ reset: false })} class="mt-2">
+				<input type="hidden" name="folder" value="" />
+				<button class="text-xs text-zinc-500 transition-colors hover:text-accent">Go back to {data.defaultFolder}</button>
+			</form>
+		{/if}
 	</section>
 
 	<section class="mt-10">
