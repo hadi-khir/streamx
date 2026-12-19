@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	private var downloads: [ObjectIdentifier: NSKeyValueObservation] = [:]
 	private var server: Process?
 	private var serverInput: Pipe?
+	private var quitting = false
+	/** When the server last had to be started again, to stop trying if it won't stay up */
+	private var restarts: [Date] = []
 
 	static func main() {
 		let app = NSApplication.shared
@@ -78,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
 	func applicationWillTerminate(_ notification: Notification) {
+		quitting = true
 		server?.terminate()
 	}
 
@@ -98,6 +102,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		}
 		try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
 		let log = data.appendingPathComponent("server.log")
+		// The last run's log is kept: if the server stopped, the reason is in it
+		let previous = data.appendingPathComponent("server.previous.log")
+		try? FileManager.default.removeItem(at: previous)
+		try? FileManager.default.moveItem(at: log, to: previous)
 		FileManager.default.createFile(atPath: log.path, contents: nil)
 
 		let process = Process()
@@ -121,6 +129,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			process.standardOutput = out
 			process.standardError = out
 		}
+		// Called off the main thread, whenever the server ends
+		process.terminationHandler = { [weak self] _ in
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated { self?.serverStopped() }
+			}
+		}
 		do {
 			try process.run()
 			server = process
@@ -130,8 +144,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		}
 	}
 
+	/** The server ended while the app is open: start it again and come back to the same page. */
+	private func serverStopped() {
+		guard !quitting, server?.isRunning != true else { return }
+		// If it won't stay up, starting it over and over won't help; ⌘R tries again
+		let now = Date()
+		restarts = restarts.filter { now.timeIntervalSince($0) < 60 }
+		guard restarts.count < 3 else { return }
+		restarts.append(now)
+		let page = webView.url?.host == siteURL.host ? webView.url : nil
+		showLaunchView()
+		startServer()
+		loadWhenServing(page: page)
+	}
+
 	/** The server takes a moment to come up; the launch view covers the wait. */
-	private func loadWhenServing(attempt: Int = 0) {
+	private func loadWhenServing(page: URL? = nil, attempt: Int = 0) {
 		var probe = URLRequest(url: siteURL.appendingPathComponent("login"))
 		probe.timeoutInterval = 2
 		URLSession.shared.dataTask(with: probe) { [weak self] _, response, _ in
@@ -139,9 +167,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 				MainActor.assumeIsolated {
 					guard let self else { return }
 					if response != nil || attempt >= 100 || self.server?.isRunning != true {
-						self.webView.load(URLRequest(url: siteURL))
+						self.webView.load(URLRequest(url: page ?? siteURL))
 					} else {
-						DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.loadWhenServing(attempt: attempt + 1) }
+						DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.loadWhenServing(page: page, attempt: attempt + 1) }
 					}
 				}
 			}
@@ -244,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			"""
 			<body style="background:#14110f;color:#cfc5b4;font:15px -apple-system;display:flex;height:90vh;align-items:center;justify-content:center;text-align:center">
 			<div><h2 style="color:#f3ede2;font:500 26px 'Iowan Old Style',Georgia,serif">Streamer didn't start</h2><p>Press ⌘R to try again.
-			If it keeps happening, the reason is in<br>~/Library/Application Support/Streamer/server.log</p></div></body>
+			If it keeps happening, the reason is in<br>~/Library/Application Support/Streamer/server.log<br>(and server.previous.log, from the run before)</p></div></body>
 			""",
 			baseURL: nil
 		)

@@ -48,7 +48,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	}
 
 	const folder = libraryFolder(user.id);
-	const problem = prepareFolder(folder);
+	const problem = await prepareFolder(folder);
 	if (problem) return json({ ok: false, message: `Downloads folder: ${problem}` }, { status: 409 });
 
 	const download = await startDownload(user.id, conn, folder, req).catch(() => null);

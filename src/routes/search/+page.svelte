@@ -1,10 +1,27 @@
 <script lang="ts">
 	import { navigating } from '$app/state';
 	import MediaCard from '$lib/components/MediaCard.svelte';
+	import type { SearchItem } from '$lib/server/xtream';
 
 	let { data } = $props();
 
-	const total = $derived(data.live.length + data.titles.length + data.otherLanguages.length);
+	// Channels arrive behind the titles. The last search's stay up, dimmed, until
+	// this one's are in, so the page doesn't jump on every letter typed.
+	let live = $state<SearchItem[]>([]);
+	let channels = $state<'looking' | 'found' | 'unavailable'>('looking');
+	$effect(() => {
+		const pending = data.live;
+		let current = true;
+		channels = 'looking';
+		pending.then((found) => {
+			if (!current) return;
+			live = found ?? [];
+			channels = found ? 'found' : 'unavailable';
+		});
+		return () => (current = false);
+	});
+
+	const total = $derived(live.length + data.titles.length + data.otherLanguages.length);
 	const searching = $derived(navigating.to?.url.pathname === '/search');
 
 	function subtitle(item: { year: number | null; languages: string[] }, showSingle: boolean): string {
@@ -46,8 +63,13 @@
 
 	{#if data.q.length < 2}
 		<p class="py-16 text-center text-zinc-500">Search for a show, movie or channel.</p>
-	{:else if data.loadError}
+	{:else if data.loadError && !live.length}
 		<p class="mt-6 rounded bg-red-500/10 px-4 py-3 text-sm text-red-400">{data.loadError}</p>
+	{:else if total === 0 && channels === 'looking' && !searching}
+		<div class="flex items-center gap-3 py-6 text-sm text-zinc-400" role="status">
+			<div class="h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent"></div>
+			Looking through the channels…
+		</div>
 	{:else if total === 0 && !searching}
 		<div class="py-16 text-center">
 			<p class="text-lg text-zinc-300">Your search for “{data.q}” did not have any matches.</p>
@@ -81,15 +103,19 @@
 			</section>
 		{/if}
 
-		{#if data.live.length}
-			<section class="mt-10">
+		{#if live.length}
+			<section class="mt-10 transition-opacity {channels === 'looking' ? 'opacity-50' : ''}">
 				<h2 class="mb-3 text-xl text-zinc-100">Live channels</h2>
 				<div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
-					{#each data.live as item (item.id)}
+					{#each live as item (item.id)}
 						<MediaCard href={liveUrl(item)} image={item.icon} title={item.name} landscape />
 					{/each}
 				</div>
 			</section>
+		{:else if channels === 'looking' && total > 0 && data.q.length >= 2}
+			<p class="mt-10 text-sm text-zinc-500" role="status">Looking through the channels…</p>
+		{:else if channels === 'unavailable' && data.q.length >= 2}
+			<p class="mt-10 text-sm text-zinc-500">Channels couldn't be searched just now: the provider didn't answer.</p>
 		{/if}
 
 		{#if data.partial && total > 0}

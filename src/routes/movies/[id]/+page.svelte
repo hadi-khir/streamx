@@ -1,6 +1,8 @@
 <script lang="ts">
-	import { requestDownload } from '$lib/library';
+	import { goto } from '$app/navigation';
+	import { downloadLabel, requestDownload, statusOf, type TitleStatus } from '$lib/downloads.svelte';
 	import Billboard from '$lib/components/Billboard.svelte';
+	import DownloadState from '$lib/components/DownloadState.svelte';
 	import MediaCard from '$lib/components/MediaCard.svelte';
 	import VersionPicker from '$lib/components/VersionPicker.svelte';
 	import { displayName } from '$lib/titles';
@@ -25,8 +27,15 @@
 	let downloading = $state(false);
 	let notice = $state<{ message: string; failed: boolean } | null>(null);
 
+	// How its download is going, or that it's already in the library from before
+	const status = $derived<TitleStatus | null>(
+		statusOf(data.connId, 'movie', data.streamId) ?? (data.downloaded ? { state: 'done', fraction: 1 } : null)
+	);
+
 	/** Saves the film into the library folder; the Downloads page follows it. */
 	async function download() {
+		// Under way or done: Downloads is where to watch it, or stop it
+		if (status && status.state !== 'failed') return goto('/downloads');
 		downloading = true;
 		const result = await requestDownload({
 			kind: 'movie',
@@ -67,6 +76,11 @@
 	}
 
 	const resuming = $derived(resumePct > 0 && resumePct < 95);
+	const watched = $derived(resumePct >= 95);
+	// What's left to watch, in the film's own terms rather than a percentage
+	const timeLeft = $derived(
+		resuming && data.progress ? fmtDuration(Math.max(60, data.progress.duration - data.progress.position)) : ''
+	);
 	const meta = $derived(
 		[data.year, data.durationSecs ? fmtDuration(data.durationSecs) : null, ...data.genres.slice(0, 3)].filter(
 			(x): x is string => !!x
@@ -93,8 +107,15 @@
 >
 	<a href={watchUrl} class="btn-play">
 		<svg class="h-6 w-6 sm:h-7 sm:w-7" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>
-		{resuming ? 'Resume' : 'Play'}
+		{resuming ? 'Resume' : watched ? 'Play again' : 'Play'}
 	</a>
+	{#if resuming}
+		<a href="{watchUrl}&restart=1" class="btn-round" title="Start from the beginning" aria-label="Start from the beginning">
+			<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">
+				<path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" />
+			</svg>
+		</a>
+	{/if}
 	<button
 		onclick={toggleFavorite}
 		class="btn-round"
@@ -111,12 +132,10 @@
 		onclick={download}
 		disabled={downloading}
 		class="btn-round disabled:opacity-50"
-		title="Download for offline viewing"
-		aria-label="Download for offline viewing"
+		title={downloadLabel(status)}
+		aria-label={downloadLabel(status)}
 	>
-		<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-			<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
-		</svg>
+		<DownloadState {status} />
 	</button>
 	<VersionPicker versions={data.versions} current={data.streamId} href={(id) => `/movies/${id}?conn=${data.connId}`} />
 </Billboard>
@@ -133,7 +152,7 @@
 			<div class="h-[3px] flex-1 rounded-full bg-zinc-700">
 				<div class="h-full rounded-full bg-accent" style="width: {resumePct}%"></div>
 			</div>
-			<span class="text-xs text-zinc-400">{Math.round(100 - resumePct)}% left</span>
+			<span class="text-xs text-zinc-400 tabular-nums">{timeLeft} left</span>
 		</div>
 	{/if}
 

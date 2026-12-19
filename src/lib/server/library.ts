@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
+import { mkdir, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
@@ -22,6 +23,13 @@ export const PARTIAL = '.part';
 // Someone pointing the library at their home folder shouldn't hang the page
 const MAX_DEPTH = 6;
 const MAX_ENTRIES = 20_000;
+// The folder is often on an external or network disk that takes many seconds to wake.
+// Nothing here may wait on it synchronously: that would stop every request, playback
+// included. And only a couple of file calls run at once, so the rest of the app
+// (which shares the same small pool of threads for them) keeps moving meanwhile.
+const AT_ONCE = 2;
+// Going from Downloads to a show to an episode reads the same folder each time
+const SCAN_FRESH_FOR = 10_000;
 
 /** The system's own folder for films: ~/Movies on a Mac, ~/Videos elsewhere. */
 export function defaultFolder(): string {
@@ -34,11 +42,12 @@ export function libraryFolder(userId: string): string {
 }
 
 /** Checks a folder can hold downloads, creating it if need be. Returns why not, or null. */
-export function prepareFolder(folder: string): string | null {
+export async function prepareFolder(folder: string): Promise<string | null> {
 	if (!isAbsolute(folder)) return 'Give the full path to a folder.';
 	try {
-		if (existsSync(folder) && !statSync(folder).isDirectory()) return "That's a file, not a folder.";
-		mkdirSync(folder, { recursive: true });
+		const existing = await stat(folder).catch(() => null);
+		if (existing && !existing.isDirectory()) return "That's a file, not a folder.";
+		if (!existing) await mkdir(folder, { recursive: true });
 	} catch {
 		return "Streamer can't create or open that folder.";
 	}
@@ -58,8 +67,8 @@ export function inLibrary(root: string, path: string): string | null {
 }
 
 /** Shows the folder in Finder, Explorer or the desktop's file manager. */
-export function revealFolder(folder: string) {
-	mkdirSync(folder, { recursive: true });
+export async function revealFolder(folder: string) {
+	await mkdir(folder, { recursive: true }).catch(() => {});
 	const [command, args] =
 		process.platform === 'darwin' ? ['open', [folder]] : process.platform === 'win32' ? ['explorer', [folder]] : ['xdg-open', [folder]];
 	spawn(command, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
@@ -99,6 +108,8 @@ export interface Library {
 	archives: LibraryFile[];
 	/** The folder held more than is listed */
 	truncated: boolean;
+	/** The folder couldn't be opened: a disk that isn't connected, most often */
+	unavailable: boolean;
 }
 
 const EPISODE_CODE = /\bS(\d{1,2})[\s._-]*E(\d{1,3})\b|\b(\d{1,2})x(\d{2,3})\b/i;
@@ -123,27 +134,36 @@ interface Scanned {
 	/** How many videos each folder holds directly */
 	videosIn: Map<string, number>;
 	truncated: boolean;
+	unavailable: boolean;
 }
 
-function scan(root: string): Scanned {
-	const out: Scanned = { videos: [], archives: [], images: new Map(), videosIn: new Map(), truncated: false };
+async function scan(root: string): Promise<Scanned> {
+	const out: Scanned = { videos: [], archives: [], images: new Map(), videosIn: new Map(), truncated: false, unavailable: false };
 	let seen = 0;
-	const walk = (dir: string, depth: number) => {
-		let entries;
+	const walk = async (dir: string, depth: number): Promise<void> => {
+		let entries: Dirent[];
 		try {
-			entries = readdirSync(join(root, dir), { withFileTypes: true });
-		} catch {
+			entries = await readdir(join(root, dir), { withFileTypes: true });
+		} catch (e) {
+			if (dir) return;
+			// There but unreadable is a problem to report. Not there at all is an empty
+			// library, unless the folder it sits in has gone too: that's a disk that
+			// isn't connected, and what was saved on it is still there.
+			const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
+			if (!missing || !(await stat(dirname(root)).catch(() => null))) out.unavailable = true;
 			return;
 		}
+		const folders: string[] = [];
+		const files: { path: string; ext: string }[] = [];
 		for (const entry of entries) {
 			if (entry.name.startsWith('.')) continue;
 			if (++seen > MAX_ENTRIES) {
 				out.truncated = true;
-				return;
+				break;
 			}
 			const path = dir ? `${dir}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) {
-				if (depth < MAX_DEPTH) walk(path, depth + 1);
+				if (depth < MAX_DEPTH) folders.push(path);
 				continue;
 			}
 			const ext = extname(entry.name).slice(1).toLowerCase();
@@ -151,25 +171,35 @@ function scan(root: string): Scanned {
 				const list = out.images.get(dir) ?? [];
 				list.push(entry.name);
 				out.images.set(dir, list);
-				continue;
-			}
-			if (!VIDEO.has(ext) && !ARCHIVE.has(ext)) continue;
-			let stat;
-			try {
-				stat = statSync(join(root, path));
-			} catch {
-				continue;
-			}
-			const file = { path, ext, size: stat.size, modified: stat.mtimeMs };
-			if (VIDEO.has(ext)) {
-				out.videos.push(file);
-				out.videosIn.set(dir, (out.videosIn.get(dir) ?? 0) + 1);
-			} else {
-				out.archives.push(file);
+			} else if (VIDEO.has(ext) || ARCHIVE.has(ext)) {
+				files.push({ path, ext });
 			}
 		}
+
+		// Sizes and dates, a couple at a time
+		let next = 0;
+		const worker = async () => {
+			while (next < files.length) {
+				const { path, ext } = files[next++];
+				const info = await stat(join(root, path)).catch(() => null);
+				if (!info) continue;
+				const file = { path, ext, size: info.size, modified: info.mtimeMs };
+				if (VIDEO.has(ext)) {
+					out.videos.push(file);
+					out.videosIn.set(dir, (out.videosIn.get(dir) ?? 0) + 1);
+				} else {
+					out.archives.push(file);
+				}
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(AT_ONCE, files.length) }, worker));
+
+		for (const folder of folders) {
+			if (out.truncated) return;
+			await walk(folder, depth + 1);
+		}
 	};
-	walk('', 0);
+	await walk('', 0);
 	return out;
 }
 
@@ -183,9 +213,65 @@ function folderPoster(scanned: Scanned, dir: string): string | null {
 	return null;
 }
 
-/** Everything playable in the library, newest first. */
-export function readLibrary(folder: string): Library {
-	const scanned = scan(folder);
+const reads = new Map<string, { at: number; pending: boolean; outdated: boolean; result: Promise<Library> }>();
+
+/** The folder changed (a download landed, a file was removed): read it again next time. */
+export function libraryChanged() {
+	for (const [folder, read] of reads) {
+		// A reading under way may have passed the change by: it isn't reused once it's done
+		if (read.pending) read.outdated = true;
+		else reads.delete(folder);
+	}
+}
+
+/**
+ * Everything playable in the library, newest first. Pages asking at the same moment
+ * share one reading of the folder, and one from the last few seconds is reused.
+ */
+export function readLibrary(folder: string): Promise<Library> {
+	const recent = reads.get(folder);
+	if (recent && (recent.pending || Date.now() - recent.at < SCAN_FRESH_FOR)) return recent.result;
+	const entry = { at: Date.now(), pending: true, outdated: false, result: buildLibrary(folder) };
+	reads.set(folder, entry);
+	entry.result.then(
+		(library) => {
+			// Fresh from when it finished, not from when a slow disk was first asked
+			entry.pending = false;
+			entry.at = Date.now();
+			if (entry.outdated && reads.get(folder) === entry) reads.delete(folder);
+			// A reading that couldn't open the folder, that a download landed during, or
+			// that stopped short of the end says nothing about what's no longer there
+			if (library.unavailable || entry.outdated || library.truncated) return;
+			const paths = new Set<string>();
+			for (const movie of library.movies) paths.add(movie.path);
+			for (const show of library.shows) for (const ep of show.episodes) paths.add(ep.path);
+			known.set(folder, paths);
+			for (const listener of listeners) listener(folder, paths);
+		},
+		() => reads.get(folder) === entry && reads.delete(folder)
+	);
+	return entry.result;
+}
+
+const known = new Map<string, Set<string>>();
+const listeners: ((folder: string, paths: Set<string>) => void)[] = [];
+
+/** Calls `listener` with the videos found each time a folder has been read. */
+export function onLibraryRead(listener: (folder: string, paths: Set<string>) => void) {
+	listeners.push(listener);
+}
+
+/**
+ * The videos the folder held when it was last read, or null if it hasn't been since
+ * the app started. Asking doesn't read it again: on an external disk that means
+ * waking it, which a page that only wants to tick off what's downloaded shouldn't do.
+ */
+export function lastKnownPaths(folder: string): Set<string> | null {
+	return known.get(folder) ?? null;
+}
+
+async function buildLibrary(folder: string): Promise<Library> {
+	const scanned = await scan(folder);
 	const shows = new Map<string, LibraryShow>();
 	const movies: LibraryMovie[] = [];
 
@@ -246,6 +332,7 @@ export function readLibrary(folder: string): Library {
 		shows: [...shows.values()].sort((a, b) => b.modified - a.modified),
 		movies: movies.sort((a, b) => b.modified - a.modified),
 		archives: scanned.archives.sort((a, b) => sortKey(a.path, b.path)),
-		truncated: scanned.truncated
+		truncated: scanned.truncated,
+		unavailable: scanned.unavailable
 	};
 }

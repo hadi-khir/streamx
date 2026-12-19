@@ -2,7 +2,7 @@
 // On a Mac, Streamer.swift does the same job with the system's WebKit.
 const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell } = require('electron');
 const { spawn } = require('node:child_process');
-const { mkdirSync, openSync, readFileSync } = require('node:fs');
+const { mkdirSync, openSync, readFileSync, renameSync } = require('node:fs');
 const { join } = require('node:path');
 
 // The port is fixed so the page's saved settings (kept per address) survive from one launch to the next
@@ -15,6 +15,9 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let win = null;
 let server = null;
+let quitting = false;
+// When the server last had to be started again, to stop trying if it won't stay up
+let restarts = [];
 
 // Two copies would fight over the port
 if (!app.requestSingleInstanceLock()) {
@@ -32,17 +35,29 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', () => server?.kill());
+app.on('will-quit', () => {
+	quitting = true;
+	server?.kill();
+});
 
 // MARK: Server
 
 /** Where the database, catalog cache, settings and log live: %APPDATA%\Streamer, or ~/.config/Streamer. */
 const dataFolder = () => app.getPath('userData');
 
+/** A server ended by a signal (a crash, the system out of memory) has no exit code, only the signal. */
+const serverRunning = () => server !== null && server.exitCode === null && server.signalCode === null;
+
 function startServer() {
-	if (server && server.exitCode === null) return;
+	if (serverRunning()) return;
 	const data = dataFolder();
 	mkdirSync(data, { recursive: true });
+	// The last run's log is kept: if the server stopped, the reason is in it
+	try {
+		renameSync(join(data, 'server.log'), join(data, 'server.previous.log'));
+	} catch {
+		// The first run has no log to keep
+	}
 	const log = openSync(join(data, 'server.log'), 'w');
 	const resources = process.resourcesPath;
 	server = spawn(
@@ -64,12 +79,31 @@ function startServer() {
 			windowsHide: true
 		}
 	);
+	const started = server;
 	server.on('error', (error) => console.error("Streamer's server didn't start:", error));
+	server.on('exit', () => {
+		if (server === started) serverStopped();
+	});
+}
+
+/** The server ended while the app is open: start it again and come back to the same page. */
+function serverStopped() {
+	if (quitting || !win || win.isDestroyed()) return;
+	// If it won't stay up, starting it over and over won't help; Ctrl+R tries again
+	const now = Date.now();
+	restarts = restarts.filter((at) => now - at < 60_000);
+	if (restarts.length >= 3) return;
+	restarts.push(now);
+	const current = win.webContents.getURL();
+	const page = current.startsWith(SITE) ? current : SITE;
+	showLaunchPage();
+	startServer();
+	loadWhenServing(page);
 }
 
 /** The server takes a moment to come up; the launch page covers the wait. */
-async function loadWhenServing() {
-	for (let attempt = 0; attempt < 100 && server.exitCode === null; attempt++) {
+async function loadWhenServing(page = SITE) {
+	for (let attempt = 0; attempt < 100 && serverRunning(); attempt++) {
 		try {
 			await fetch(`${SITE}/login`, { signal: AbortSignal.timeout(2000) });
 			break;
@@ -77,7 +111,7 @@ async function loadWhenServing() {
 			await new Promise((resolve) => setTimeout(resolve, 200));
 		}
 	}
-	load(SITE);
+	load(page);
 }
 
 // MARK: Window
@@ -147,7 +181,7 @@ function openOutside(url) {
 
 function reload() {
 	// After a failed load the current page is the error page, not the site
-	if (win.webContents.getURL().startsWith(SITE) && server?.exitCode === null) {
+	if (win.webContents.getURL().startsWith(SITE) && serverRunning()) {
 		win.webContents.reload();
 	} else {
 		showLaunchPage();
@@ -196,5 +230,6 @@ function showLaunchPage() {
 
 function showErrorPage() {
 	showPage(`<div><h2 style="color:#f3ede2;font:500 26px 'Iowan Old Style',Georgia,serif">Streamer didn't start</h2>
-		<p>Press Ctrl+R to try again. If it keeps happening, the reason is in<br>${join(dataFolder(), 'server.log')}</p></div>`);
+		<p>Press Ctrl+R to try again. If it keeps happening, the reason is in<br>${join(dataFolder(), 'server.log')}<br>
+		(and server.previous.log, from the run before)</p></div>`);
 }

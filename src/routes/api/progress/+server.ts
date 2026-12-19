@@ -20,19 +20,28 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	requireConnectionApi(user, connectionId);
 	notePlayback(connectionId);
 
-	const position = Number(body.position) || 0;
-	const duration = Number(body.duration) || 0;
+	const position = Math.max(0, Number(body.position) || 0);
+	const duration = Math.max(0, Number(body.duration) || 0);
+	const seriesId = body.seriesId ? Number(body.seriesId) : null;
+	const name = String(body.name ?? `Stream ${streamId}`);
+	const icon = body.icon ? String(body.icon) : null;
+	const ext = body.ext ? String(body.ext) : null;
+	// The show's own artwork: history cards shouldn't be the still from whichever episode was opened
+	const seriesIcon = seriesId && typeof body.seriesIcon === 'string' && body.seriesIcon ? body.seriesIcon : null;
 
+	// This is the only place history is written: the player reports in once a title
+	// is really playing, then as it goes, on pause and on the way out.
 	db.insert(watchProgress)
 		.values({
 			userId: user.id,
 			connectionId,
 			streamType,
 			streamId,
-			seriesId: body.seriesId ? Number(body.seriesId) : null,
-			name: String(body.name ?? `Stream ${streamId}`),
-			icon: body.icon ? String(body.icon) : null,
-			ext: body.ext ? String(body.ext) : null,
+			seriesId,
+			name,
+			icon,
+			seriesIcon,
+			ext,
 			position,
 			duration,
 			updatedAt: Date.now()
@@ -45,12 +54,28 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 				watchProgress.streamId
 			],
 			set: {
-				// Never regress a saved position with the initial 0/0 ping
+				name,
+				icon,
+				ext,
+				// A report from the very start mustn't wipe out where you'd got to
 				...(position > 0 ? { position, duration } : {}),
 				updatedAt: Date.now()
 			}
 		})
 		.run();
+
+	if (seriesIcon && seriesId) {
+		db.update(watchProgress)
+			.set({ seriesIcon })
+			.where(
+				and(
+					eq(watchProgress.userId, user.id),
+					eq(watchProgress.connectionId, connectionId),
+					eq(watchProgress.seriesId, seriesId)
+				)
+			)
+			.run();
+	}
 
 	return json({ ok: true });
 };

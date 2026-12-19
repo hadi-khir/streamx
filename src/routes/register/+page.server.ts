@@ -32,7 +32,7 @@ export const actions: Actions = {
 
 		const token = auth.generateSessionToken();
 		const session = auth.createSession(token, user.id);
-		auth.setSessionTokenCookie(event, token, session.expiresAt);
+		auth.setSessionTokenCookie(event, token);
 		redirect(303, '/settings?setup=1');
 	}
 };

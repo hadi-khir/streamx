@@ -1,6 +1,7 @@
 import { requireConnection } from '$lib/server/connections';
 import { withPins } from '$lib/server/pins';
-import { getSeriesCategories, getSeries } from '$lib/server/xtream';
+import { browseTitles } from '$lib/server/browse';
+import { getSeriesCategories } from '$lib/server/xtream';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -11,25 +12,12 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	try {
 		rawCategories = await getSeriesCategories(conn);
 	} catch {
-		// page shows loadError from the series call instead
+		// The listing below says what went wrong
 	}
 	const categories = withPins(user.id, conn.id, 'series', rawCategories);
 
 	const selected = url.searchParams.get('cat') ?? categories[0]?.id ?? 'all';
+	const { items, total, loadError } = await browseTitles(conn, 'series', selected);
 
-	let series: { series_id: number; name: string; cover: string; rating: string | null }[] = [];
-	let loadError = '';
-	try {
-		const list = await getSeries(conn, selected === 'all' ? null : selected);
-		series = (list ?? []).map((s) => ({
-			series_id: s.series_id,
-			name: s.name,
-			cover: s.cover,
-			rating: s.rating ? String(s.rating) : null
-		}));
-	} catch (e) {
-		loadError = e instanceof Error ? e.message : 'Failed to load series';
-	}
-
-	return { connId: conn.id, categories, selected, series, loadError };
+	return { connId: conn.id, categories, selected, items, total, loadError };
 };

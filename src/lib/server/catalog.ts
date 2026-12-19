@@ -1,9 +1,7 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { env } from '$env/dynamic/private';
 import { buildApiUrl, type Category, type XtreamConn } from '$lib/server/xtream';
-import { isAdultCategory, isEnglishCategory, parseRating, titleKey } from '$lib/server/popular';
+import { isAdultCategory, isEnglishCategory, isPlayableTitle, parseRating, titleKey } from '$lib/server/popular';
+import { dataPath, readJson, writeJson } from '$lib/server/data-dir';
 
 /**
  * Every movie and show the provider carries, in one list. Providers won't
@@ -49,7 +47,8 @@ interface State {
 	partial: CatalogItem[];
 	partialCategories: Catalog['categories'];
 	building: Promise<void> | null;
-	loadedFromDisk: boolean;
+	/** Reading the saved copy in, once per launch */
+	loading: Promise<void> | null;
 }
 
 const states = new Map<string, State>();
@@ -59,9 +58,16 @@ function providerKey(conn: XtreamConn): string {
 }
 
 function diskPath(key: string): string {
-	const dbPath = env.DATABASE_URL || './data/streamx.db';
 	const hash = createHash('sha1').update(key).digest('hex').slice(0, 16);
-	return join(dirname(dbPath), 'catalog', `${hash}.json`);
+	return dataPath('catalog', `${hash}.json`);
+}
+
+/**
+ * A catalog has become the current one: get its lookup tables ready behind the
+ * scenes, so the first page to want them doesn't stop to build them.
+ */
+function nowCurrent(catalog: Catalog) {
+	import('$lib/server/warm').then((warm) => warm.prepareCatalog(catalog)).catch(() => {});
 }
 
 const GENRE_WORDS: [RegExp, string][] = [
@@ -217,33 +223,36 @@ async function build(conn: XtreamConn, state: State) {
 	state.partial = [];
 	state.partialCategories = {};
 
+	if (adopt) nowCurrent(catalog);
+
 	if (!adopt || !items.length) return;
-	try {
-		const path = diskPath(providerKey(conn));
-		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(`${path}.tmp`, JSON.stringify(catalog));
-		renameSync(`${path}.tmp`, path);
-	} catch (e) {
-		console.error('Could not save catalog:', e);
-	}
+	await writeJson(diskPath(providerKey(conn)), catalog).catch((e) => console.error('Could not save catalog:', e));
+}
+
+/** The copy saved by an earlier launch, if there is one. */
+async function loadSaved(state: State, key: string) {
+	const saved = await readJson<Catalog>(diskPath(key));
+	// A build that finished meanwhile is newer than anything on disk
+	if (!saved || !Array.isArray(saved.items) || state.catalog) return;
+	state.catalog = saved;
+	nowCurrent(saved);
 }
 
 function stateFor(conn: XtreamConn): State {
 	const key = providerKey(conn);
 	let state = states.get(key);
 	if (!state) {
-		state = { catalog: null, partial: [], partialCategories: {}, building: null, loadedFromDisk: false };
+		state = { catalog: null, partial: [], partialCategories: {}, building: null, loading: null };
 		states.set(key, state);
 	}
-	if (!state.loadedFromDisk) {
-		state.loadedFromDisk = true;
-		try {
-			state.catalog = JSON.parse(readFileSync(diskPath(key), 'utf8'));
-		} catch {
-			// First run for this provider
-		}
-	}
 	return state;
+}
+
+/** Reads a provider's saved catalog in ahead of the first page that wants it. */
+export function warmCatalog(conn: XtreamConn): Promise<void> {
+	const state = stateFor(conn);
+	// A saved copy that can't be read is the same as not having one
+	return (state.loading ??= loadSaved(state, providerKey(conn)).catch(() => {}));
 }
 
 /**
@@ -253,6 +262,7 @@ function stateFor(conn: XtreamConn): State {
  */
 export async function getCatalog(conn: XtreamConn, waitMs = 0): Promise<Catalog> {
 	const state = stateFor(conn);
+	await warmCatalog(conn);
 	const stale = !state.catalog || Date.now() - state.catalog.builtAt > REFRESH_AFTER;
 	if (stale && !state.building) {
 		state.building = build(conn, state)
@@ -269,6 +279,31 @@ export async function getCatalog(conn: XtreamConn, waitMs = 0): Promise<Catalog>
 	return { items: [...state.partial], categories: { ...state.partialCategories }, builtAt: 0, complete: false };
 }
 
+export interface ItemFacts {
+	/** "movie:123": the item's identity on this provider */
+	key: string;
+	/** Its name with the provider's decoration stripped, for telling copies and outside lists apart */
+	title: string;
+	/** Not a divider row, nor marked as another country's cut */
+	playable: boolean;
+}
+
+const facts = new WeakMap<CatalogItem, ItemFacts>();
+
+/**
+ * What every pass over the catalog asks of a title, worked out once. Normalising
+ * a name is a string of regular expressions, and the home page makes half a dozen
+ * passes over a hundred thousand of them.
+ */
+export function factsOf(item: CatalogItem): ItemFacts {
+	let known = facts.get(item);
+	if (!known) {
+		known = { key: `${item.kind}:${item.id}`, title: titleKey(item.name), playable: isPlayableTitle(item.name) };
+		facts.set(item, known);
+	}
+	return known;
+}
+
 const byKey = new WeakMap<object, Map<string, CatalogItem[]>>();
 
 /** Titles keyed by their normalised name, for matching outside lists (TMDB) against the catalog. */
@@ -277,7 +312,7 @@ export function titleIndex(catalog: Catalog): Map<string, CatalogItem[]> {
 	if (!index) {
 		index = new Map();
 		for (const item of catalog.items) {
-			const key = titleKey(item.name);
+			const key = factsOf(item).title;
 			if (!key) continue;
 			const list = index.get(key);
 			if (list) list.push(item);
@@ -292,7 +327,7 @@ export function titleIndex(catalog: Catalog): Map<string, CatalogItem[]> {
 export function findItem(catalog: Catalog, kind: 'movie' | 'series', id: number): CatalogItem | undefined {
 	let ids = idIndexes.get(catalog);
 	if (!ids) {
-		ids = new Map(catalog.items.map((i) => [`${i.kind}:${i.id}`, i]));
+		ids = new Map(catalog.items.map((i) => [factsOf(i).key, i]));
 		idIndexes.set(catalog, ids);
 	}
 	return ids.get(`${kind}:${id}`);

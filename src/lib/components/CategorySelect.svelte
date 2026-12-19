@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
+
 	interface CategoryWithPin {
 		id: string;
 		name: string;
@@ -23,7 +25,7 @@
 
 <select
 	class="rounded-lg border border-surface-700 bg-surface-900 px-2 py-1.5 text-sm lg:hidden"
-	onchange={(e) => (location.href = `${basePath}?cat=${encodeURIComponent(e.currentTarget.value)}`)}
+	onchange={(e) => goto(`${basePath}?cat=${encodeURIComponent(e.currentTarget.value)}`)}
 >
 	<option value="all" selected={selected === 'all'}>{allLabel}</option>
 	{#if pinned.length}

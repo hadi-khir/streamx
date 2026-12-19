@@ -12,7 +12,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	const ext = extname(path).slice(1).toLowerCase();
 	if (!full || !VIDEO.has(ext)) error(404, 'Not in your downloads');
 
-	const library = readLibrary(folder);
+	const library = await readLibrary(folder);
 	const show = library.shows.find((s) => s.episodes.some((ep) => ep.path === path));
 	const index = show?.episodes.findIndex((ep) => ep.path === path) ?? -1;
 	const episode = show?.episodes[index];

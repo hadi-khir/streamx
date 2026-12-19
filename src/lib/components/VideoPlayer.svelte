@@ -20,6 +20,7 @@
 		transcode = null,
 		audioCodec = null,
 		durationHint = null,
+		artwork = null,
 		title = '',
 		subtitle = '',
 		onBack,
@@ -28,6 +29,10 @@
 		attempts: Attempt[];
 		live?: boolean;
 		initialPosition?: number;
+		/**
+		 * Called once a title is really playing (0, 0 for live, which has no position),
+		 * then with where it's got to: as it plays, on pause and on the way out.
+		 */
 		onProgress?: (position: number, duration: number) => void;
 		/** Shown as an up-next card when playback ends; omit to disable autoplay. */
 		nextUp?: { title: string; image: string | null } | null;
@@ -38,6 +43,8 @@
 		audioCodec?: string | null;
 		/** Length in seconds — a re-encoded stream can't report its own */
 		durationHint?: number | null;
+		/** Poster for the system's Now Playing display */
+		artwork?: string | null;
 		title?: string;
 		subtitle?: string;
 		onBack?: () => void;
@@ -56,6 +63,17 @@
 
 	const VOLUME_KEY = 'streamx:volume';
 	const MUTED_KEY = 'streamx:muted';
+	const SPEED_KEY = 'streamx:speed';
+	const CLOCK_KEY = 'streamx:clock';
+
+	const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+	const REPORT_EVERY = 10_000;
+	// Playback that has stood still this long has lost its source, not just fallen behind
+	const STALL_LIVE = 15_000;
+	const STALL_VOD = 30_000;
+	const MAX_RECOVERIES = 3;
+	// Uninterrupted play that earns a stream its retries back
+	const HEALTHY_AFTER = 30_000;
 
 	// Codecs every browser decodes, and the MSE names to ask about the rest:
 	// Safari plays AC-3 and E-AC-3 itself, Chrome and Firefox don't.
@@ -89,6 +107,12 @@
 	let showControls = $state(true);
 	let flash = $state<'play' | 'pause' | 'back' | 'forward' | null>(null);
 	let toast = $state('');
+	let speed = $state(1);
+	let speedOpen = $state(false);
+	/** The clock beside the scrubber counts down, or shows time played of the total */
+	let showElapsed = $state(false);
+	let pipAvailable = $state(false);
+	let inPip = $state(false);
 
 	// Audio handling
 	/** 'fixed' plays the server's AAC re-encode; time there is offset + video time */
@@ -112,7 +136,17 @@
 	let countdown = $state(0);
 
 	let attempt = 0; // generation counter to invalidate stale callbacks
+	/** Stops the source attempt in flight: its timers and listeners must not outlive it */
+	let cancelAttempt: (() => void) | null = null;
 	let seeked = false;
+	/** The title this player is on: its reporter, and what has been said about it so far */
+	let report: typeof onProgress;
+	let started = false;
+	let lastSeen = { position: 0, duration: 0 };
+	let lastReported = -1;
+	let recoveries = 0;
+	let stallRound = $state(0);
+	let healthyTimer: ReturnType<typeof setTimeout>;
 	let hideTimer: ReturnType<typeof setTimeout>;
 	let flashTimer: ReturnType<typeof setTimeout>;
 	let toastTimer: ReturnType<typeof setTimeout>;
@@ -135,6 +169,8 @@
 	const shownPct = $derived(
 		dragging ? dragPct : seekable ? Math.min(1, position / duration) : 0
 	);
+	/** The moment the clock reads: under the thumb while scrubbing */
+	const clockAt = $derived(dragging ? dragPct * duration : position);
 	const bufferedPct = $derived(
 		seekable ? Math.min(1, ((mode === 'fixed' ? offset : 0) + bufferedEnd) / duration) : 0
 	);
@@ -150,11 +186,22 @@
 	}
 
 	function cleanup() {
+		cancelAttempt?.();
+		cancelAttempt = null;
 		if (hls) {
 			hls.destroy();
 			hls = null;
 		}
 		stopFeed();
+	}
+
+	/** Where this title has got to, if that's news (or `again`, to say someone is still here). */
+	function reportNow(again = false) {
+		if (!report || live || !started) return;
+		const { position: at, duration: length } = lastSeen;
+		if (!(at > 0) || (!again && Math.abs(at - lastReported) < 1)) return;
+		lastReported = at;
+		report(at, length);
 	}
 
 	/**
@@ -353,10 +400,12 @@
 		});
 
 		let settled = false;
+		let retry: ReturnType<typeof setTimeout>;
 
 		instance.on(Hls.Events.MANIFEST_PARSED, () => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(deadline);
 			onSuccess();
 			attemptPlay();
 		});
@@ -374,6 +423,7 @@
 
 			if (data.fatal && !settled) {
 				settled = true;
+				clearTimeout(deadline);
 				instance.destroy();
 				if (hls === instance) hls = null;
 				onFail();
@@ -381,7 +431,11 @@
 				if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
 					instance.recoverMediaError();
 				} else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-					setTimeout(() => instance.startLoad(), 2000);
+					clearTimeout(retry);
+					retry = setTimeout(() => {
+						// Only if this is still the stream on screen
+						if (hls === instance) instance.startLoad();
+					}, 2000);
 				}
 			}
 		});
@@ -390,7 +444,7 @@
 		instance.attachMedia(video);
 		hls = instance;
 
-		setTimeout(() => {
+		const deadline = setTimeout(() => {
 			if (!settled) {
 				settled = true;
 				log(`${label}: timed out`);
@@ -399,6 +453,12 @@
 				onFail();
 			}
 		}, 12_000);
+
+		cancelAttempt = () => {
+			settled = true;
+			clearTimeout(deadline);
+			clearTimeout(retry);
+		};
 	}
 
 	function tryDirect(
@@ -412,11 +472,15 @@
 		cleanup();
 		let settled = false;
 
-		const finish = (ok: boolean) => {
-			if (settled) return;
+		const stop = () => {
 			settled = true;
+			clearTimeout(deadline);
 			video.removeEventListener('canplay', onCanPlay);
 			video.removeEventListener('error', onErr);
+		};
+		const finish = (ok: boolean) => {
+			if (settled) return;
+			stop();
 			if (ok) {
 				onSuccess();
 				attemptPlay();
@@ -439,7 +503,9 @@
 			video.load();
 		}
 
-		setTimeout(() => finish(false), timeout);
+		// Left running, this would fire into whichever stream came next and tear it down
+		const deadline = setTimeout(() => finish(false), timeout);
+		cancelAttempt = stop;
 	}
 
 	/** Play the AAC re-encode from `at` seconds; `then` runs if it fails to start. */
@@ -560,9 +626,16 @@
 			fixedTrack = 0;
 			fixedRetries = 0;
 			switchedForSilence = false;
+			report = onProgress;
+			started = false;
+			lastSeen = { position: 0, duration: 0 };
+			lastReported = -1;
+			recoveries = 0;
 			start();
 		});
 		return () => {
+			// The last word on this title, before the next one (or nothing) takes its place
+			reportNow();
 			attempt++;
 			cleanup();
 		};
@@ -573,6 +646,78 @@
 		const savedVolume = parseFloat(localStorage.getItem(VOLUME_KEY) ?? '');
 		if (isFinite(savedVolume) && savedVolume > 0 && savedVolume <= 1) video.volume = savedVolume;
 		video.muted = localStorage.getItem(MUTED_KEY) === '1';
+		const savedSpeed = parseFloat(localStorage.getItem(SPEED_KEY) ?? '');
+		if (SPEEDS.includes(savedSpeed)) speed = savedSpeed;
+		showElapsed = localStorage.getItem(CLOCK_KEY) === 'elapsed';
+		const v = video as any;
+		pipAvailable =
+			(document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') ||
+			(typeof v.webkitSupportsPresentationMode === 'function' && v.webkitSupportsPresentationMode('picture-in-picture'));
+	});
+
+	$effect(() => {
+		const entered = () => (inPip = true);
+		const left = () => (inPip = false);
+		const changed = () => (inPip = (video as any).webkitPresentationMode === 'picture-in-picture');
+		video.addEventListener('enterpictureinpicture', entered);
+		video.addEventListener('leavepictureinpicture', left);
+		video.addEventListener('webkitpresentationmodechanged', changed);
+		return () => {
+			video.removeEventListener('enterpictureinpicture', entered);
+			video.removeEventListener('leavepictureinpicture', left);
+			video.removeEventListener('webkitpresentationmodechanged', changed);
+		};
+	});
+
+	// The default too: it's what a newly opened source starts at, and seeking the
+	// re-encode opens one each time
+	$effect(() => {
+		const rate = live ? 1 : speed;
+		video.defaultPlaybackRate = rate;
+		if (status === 'playing' && video.playbackRate !== rate) video.playbackRate = rate;
+	});
+
+	// Stood still too long: the source is gone (a dropped channel, a provider that
+	// hung up), and waiting won't bring it back. Reconnect where it stopped.
+	$effect(() => {
+		stallRound; // armed again after each reconnect that leaves the spinner up
+		// Paused is not stalled: nobody is waiting on it
+		if (!buffering || !playing || status !== 'playing') return;
+		const timer = setTimeout(recover, live ? STALL_LIVE : STALL_VOD);
+		return () => clearTimeout(timer);
+	});
+
+	// What's playing, for the system's media keys, headphones and Now Playing
+	$effect(() => {
+		if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+		const describe = (art: string | null) =>
+			new MediaMetadata({ title: title || 'Streamer', artist: subtitle || '', artwork: art ? [{ src: art }] : [] });
+		try {
+			navigator.mediaSession.metadata = describe(artwork);
+		} catch {
+			// An address the browser can't make sense of: the title alone will do
+			navigator.mediaSession.metadata = describe(null);
+		}
+	});
+	$effect(() => {
+		if (!('mediaSession' in navigator)) return;
+		const set = (action: MediaSessionAction, handler: (() => void) | null) => {
+			try {
+				navigator.mediaSession.setActionHandler(action, handler);
+			} catch {
+				// Not every browser knows every action
+			}
+		};
+		const canSkip = seekable;
+		const hasNext = Boolean(nextUp && onPlayNext);
+		set('play', attemptPlay);
+		set('pause', () => video.pause());
+		set('seekbackward', canSkip ? () => skip(-SKIP) : null);
+		set('seekforward', canSkip ? () => skip(SKIP) : null);
+		set('nexttrack', hasNext ? playNext : null);
+		return () => {
+			for (const action of ['play', 'pause', 'seekbackward', 'seekforward', 'nexttrack'] as const) set(action, null);
+		};
 	});
 
 	// Detect video that plays without any decoded audio (e.g. AC-3 in Chrome)
@@ -597,14 +742,13 @@
 		return () => clearTimeout(audioCheckTimer);
 	});
 
-	// Periodic progress reporting for VOD
+	// Where you've got to, saved as you watch. Pausing and leaving save it too.
+	// Paused, the same report goes out unchanged: it's how the server knows someone
+	// still has this stream open, and keeps a download from taking its connection.
 	$effect(() => {
-		if (!onProgress || live) return;
-		const timer = setInterval(() => {
-			if (video && position > 0 && duration > 0 && isFinite(duration)) {
-				onProgress(position, duration);
-			}
-		}, 10_000);
+		if (live || status !== 'playing') return;
+		const paused = !playing;
+		const timer = setInterval(() => reportNow(paused), REPORT_EVERY);
 		return () => clearInterval(timer);
 	});
 
@@ -613,9 +757,70 @@
 		clearTimeout(flashTimer);
 		clearTimeout(toastTimer);
 		clearTimeout(audioCheckTimer);
+		clearTimeout(healthyTimer);
 		clearInterval(countdownTimer);
 		cleanup();
+		if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
 	});
+
+	/** Reconnect a stream that died mid-play, a few times before giving up on it. */
+	function recover() {
+		if (status !== 'playing') return;
+		clearTimeout(healthyTimer);
+		if (recoveries++ >= MAX_RECOVERIES) {
+			log('Lost the stream and could not get it back');
+			attempt++;
+			cleanup();
+			buffering = false;
+			status = 'error';
+			return;
+		}
+		if (mode === 'fixed' && !live) {
+			seekTo(position, true);
+			stallRound++;
+		} else {
+			start(live ? 0 : position || resumeAt);
+		}
+		log(`Reconnecting (${recoveries}/${MAX_RECOVERIES})`);
+		say('Reconnecting…');
+	}
+
+	function setSpeed(rate: number) {
+		speed = rate;
+		speedOpen = false;
+		try {
+			localStorage.setItem(SPEED_KEY, String(rate));
+		} catch {
+			// Private mode: it just won't stick
+		}
+	}
+
+	function stepSpeed(direction: 1 | -1) {
+		if (live) return;
+		const next = SPEEDS[SPEEDS.indexOf(speed) + direction];
+		if (next == null) return;
+		setSpeed(next);
+		say(`${next}× speed`);
+	}
+
+	function toggleClock() {
+		showElapsed = !showElapsed;
+		try {
+			localStorage.setItem(CLOCK_KEY, showElapsed ? 'elapsed' : 'remaining');
+		} catch {
+			// Private mode
+		}
+	}
+
+	function togglePip() {
+		const v = video as any;
+		if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') {
+			if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+			else video.requestPictureInPicture().catch(() => say("Picture in picture isn't available for this stream"));
+		} else if (typeof v.webkitSetPresentationMode === 'function') {
+			v.webkitSetPresentationMode(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture');
+		}
+	}
 
 	function switchAudioTrack(id: number) {
 		if (!hls) return;
@@ -698,6 +903,10 @@
 	 * a double tap on either half skips like a phone player.
 	 */
 	function onSurfacePointer(e: PointerEvent) {
+		if (speedOpen) {
+			speedOpen = false;
+			return;
+		}
 		if (e.pointerType === 'mouse') {
 			togglePlay();
 			return;
@@ -741,7 +950,15 @@
 		}
 		// Mark the episode finished so it resumes from the start, not the last
 		// periodic ping a few seconds short of the end.
-		if (duration > 0 && isFinite(duration)) onProgress?.(duration, duration);
+		if (duration > 0 && isFinite(duration)) {
+			lastSeen = { position: duration, duration };
+			reportNow();
+		} else if (lastSeen.position > 0 && lastSeen.position - initialPosition < 15) {
+			// Nobody ever said how long this is, and it ended almost as soon as it was
+			// resumed: it was at its end. Say so, or it would resume there for ever.
+			lastSeen = { position: lastSeen.position, duration: lastSeen.position };
+			reportNow(true);
+		}
 		if (!nextUp || !onPlayNext) return;
 		showControls = true;
 		countdown = NEXT_DELAY;
@@ -836,9 +1053,34 @@
 				e.preventDefault();
 				video.volume = Math.max(0, video.volume - 0.1);
 				break;
-			case 'Escape':
-				if (!document.fullscreenElement && countdown === 0) onBack?.();
+			case 'p':
+				if (pipAvailable) {
+					e.preventDefault();
+					togglePip();
+				}
 				break;
+			case '>':
+				stepSpeed(1);
+				break;
+			case '<':
+				stepSpeed(-1);
+				break;
+			case 'Home':
+				if (seekable) {
+					e.preventDefault();
+					seekTo(0);
+				}
+				break;
+			case 'Escape':
+				if (speedOpen) speedOpen = false;
+				else if (!document.fullscreenElement && countdown === 0) onBack?.();
+				break;
+			default:
+				// 0–9 jump to that tenth of the title
+				if (seekable && /^[0-9]$/.test(e.key)) {
+					e.preventDefault();
+					seekTo((Number(e.key) / 10) * duration);
+				}
 		}
 		resetHideTimer();
 	}
@@ -858,12 +1100,21 @@
 	}
 
 	const controlsVisible = $derived(
-		(showControls || !playing || dragging) && status === 'playing' && countdown === 0
+		(showControls || !playing || dragging || speedOpen) && status === 'playing' && countdown === 0
 	);
 </script>
 
-<svelte:window onkeydown={onKey} onpagehide={() => openFeedUrl && closeFeed(openFeedUrl)} />
-<svelte:document onfullscreenchange={() => (fullscreen = document.fullscreenElement != null)} />
+<svelte:window
+	onkeydown={onKey}
+	onpagehide={() => {
+		reportNow();
+		if (openFeedUrl) closeFeed(openFeedUrl);
+	}}
+/>
+<svelte:document
+	onfullscreenchange={() => (fullscreen = document.fullscreenElement != null)}
+	onvisibilitychange={() => document.visibilityState === 'hidden' && reportNow()}
+/>
 
 <div
 	bind:this={container}
@@ -881,10 +1132,13 @@
 		onpause={() => {
 			playing = false;
 			showControls = true;
+			reportNow();
 		}}
 		ontimeupdate={() => {
 			currentTime = video.currentTime;
 			updateBuffered();
+			// A stream that can't say how long it is still has a place to come back to
+			if (!live) lastSeen = { position, duration: isFinite(duration) && duration > 0 ? duration : 0 };
 		}}
 		onprogress={updateBuffered}
 		ondurationchange={() => (nativeDuration = video.duration)}
@@ -900,18 +1154,31 @@
 		}}
 		onwaiting={() => {
 			if (status === 'playing') buffering = true;
+			// Only uninterrupted play earns a stream its retries back
+			clearTimeout(healthyTimer);
 		}}
 		onplaying={() => {
 			status = 'playing';
 			buffering = false;
 			fixedRetries = 0;
+			// This is what puts a title in the history: it played, rather than its page being opened
+			if (!started) {
+				started = true;
+				report?.(0, 0);
+			}
+			clearTimeout(healthyTimer);
+			healthyTimer = setTimeout(() => (recoveries = 0), HEALTHY_AFTER);
 		}}
 		onloadedmetadata={onLoadedMetadata}
 		onended={onEnded}
 		onerror={() => {
+			if (status !== 'playing') return;
 			// The re-encode's source dropped mid-play: reconnect where it left off
-			if (status === 'playing' && mode === 'fixed' && !live && fixedRetries++ < 3) {
-				seekTo(position, true);
+			if (mode === 'fixed' && !live) {
+				if (fixedRetries++ < 3) seekTo(position, true);
+			} else if (!hls) {
+				// A plain stream that broke off; hls.js sees to its own
+				recover();
 			}
 		}}
 	></video>
@@ -1131,9 +1398,17 @@
 						</div>
 					{/if}
 				</div>
-				<span class="w-16 text-right text-xs text-white tabular-nums sm:text-sm">
-					{formatTime(Math.max(0, duration - (dragging ? dragPct * duration : position)))}
-				</span>
+				<button
+					onclick={toggleClock}
+					class="shrink-0 text-right text-xs text-white tabular-nums sm:text-sm {showElapsed ? '' : 'w-16'}"
+					title={showElapsed ? 'Show time left' : 'Show time played'}
+				>
+					{#if showElapsed}
+						{formatTime(clockAt)} <span class="text-zinc-400">/ {formatTime(duration)}</span>
+					{:else}
+						{formatTime(Math.max(0, duration - clockAt))}
+					{/if}
+				</button>
 			</div>
 		{/if}
 
@@ -1224,6 +1499,51 @@
 						<option value={track.index}>{track.name}</option>
 					{/each}
 				</select>
+			{/if}
+
+			{#if !live}
+				<div class="relative">
+					<button
+						onclick={() => (speedOpen = !speedOpen)}
+						class="rounded-full px-2 py-1.5 text-sm font-semibold tabular-nums transition-transform hover:scale-110 {speed === 1 ? 'text-white' : 'text-accent'}"
+						title="Playback speed (< >)"
+						aria-label="Playback speed"
+						aria-expanded={speedOpen}
+					>
+						{speed}×
+					</button>
+					{#if speedOpen}
+						<div class="absolute right-0 bottom-full mb-2 w-28 overflow-hidden rounded-md bg-zinc-900/95 py-1 shadow-2xl ring-1 ring-white/10" role="menu">
+							{#each SPEEDS as rate (rate)}
+								<button
+									onclick={() => setSpeed(rate)}
+									role="menuitemradio"
+									aria-checked={rate === speed}
+									class="flex w-full items-center justify-between px-3 py-1.5 text-left text-sm tabular-nums hover:bg-white/10 {rate === speed ? 'font-semibold text-accent' : 'text-zinc-200'}"
+								>
+									{rate === 1 ? 'Normal' : `${rate}×`}
+									{#if rate === speed}
+										<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>
+									{/if}
+								</button>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
+			{#if pipAvailable}
+				<button
+					onclick={togglePip}
+					class="rounded-full p-1.5 transition-transform hover:scale-110 max-sm:hidden {inPip ? 'text-accent' : 'text-white'}"
+					title="Picture in picture (p)"
+					aria-label="Picture in picture"
+				>
+					<svg class="h-7 w-7" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+						<path stroke-linecap="round" stroke-linejoin="round" d="M3.75 5.25h16.5v13.5H3.75z" />
+						<path stroke-linecap="round" stroke-linejoin="round" d="M12 12h6v4.5h-6z" fill="currentColor" fill-opacity=".35" />
+					</svg>
+				</button>
 			{/if}
 
 			<button onclick={toggleFullscreen} class="rounded-full p-1.5 text-white transition-transform hover:scale-110" title="Fullscreen (f)">

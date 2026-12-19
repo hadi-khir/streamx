@@ -1,19 +1,34 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import DownloadList from '$lib/components/DownloadList.svelte';
 	import MediaCard from '$lib/components/MediaCard.svelte';
+	import Spinner from '$lib/components/Spinner.svelte';
 	import { formatBytes, libraryFileUrl, libraryShowUrl, libraryWatchUrl, savedPosition, watchedFraction } from '$lib/library';
+	import type { Library } from '$lib/server/library';
 
 	let { data } = $props();
 
-	const library = $derived(data.library);
-	const empty = $derived(!library.shows.length && !library.movies.length);
-
-	// Where you got to is kept in this browser, so it's filled in once the page is here
+	// The folder is read behind the page. What was listed stays up while it's read
+	// again (a download finishing asks for that), so the page doesn't blink.
+	let library = $state<Library | null>(null);
+	let failed = $state(false);
+	// Where you got to is kept in this browser, so it's filled in once the list is here
 	let progress = $state<Record<string, number>>({});
-	onMount(() => {
-		progress = Object.fromEntries(library.movies.map((m) => [m.path, watchedFraction(savedPosition(m.path))]));
+	$effect(() => {
+		const pending = data.library;
+		let current = true;
+		pending.then(
+			(read) => {
+				if (!current) return;
+				library = read;
+				failed = false;
+				progress = Object.fromEntries(read.movies.map((m) => [m.path, watchedFraction(savedPosition(m.path))]));
+			},
+			() => current && (failed = true)
+		);
+		return () => (current = false);
 	});
+
+	const empty = $derived(library != null && !library.shows.length && !library.movies.length);
 
 	function reveal() {
 		fetch('/api/library/reveal', { method: 'POST' }).catch(() => null);
@@ -26,8 +41,8 @@
 	<div class="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
 		<div class="min-w-0">
 			<h1 class="text-2xl sm:text-3xl">Downloads</h1>
-			<p class="mt-1 truncate text-sm text-zinc-500" title={library.folder}>
-				Watch these without a connection. They're saved in <span class="text-zinc-300">{library.folder}</span>
+			<p class="mt-1 truncate text-sm text-zinc-500" title={data.folder}>
+				Watch these without a connection. They're saved in <span class="text-zinc-300">{data.folder}</span>
 			</p>
 		</div>
 		<div class="flex shrink-0 gap-2">
@@ -47,7 +62,24 @@
 		</section>
 	{/if}
 
-	{#if empty && !data.downloads.length}
+	{#if !library}
+		<div class="mx-auto max-w-md py-20 text-center" role="status">
+			{#if failed}
+				<p class="text-lg text-zinc-300">Couldn't read the downloads folder.</p>
+				<p class="mt-2 text-sm leading-relaxed text-zinc-500">Check that its disk is connected, or pick another folder.</p>
+			{:else}
+				<div class="flex justify-center"><Spinner /></div>
+				<p class="mt-5 text-sm text-zinc-500">Reading your downloads folder…</p>
+			{/if}
+		</div>
+	{:else if library.unavailable}
+		<div class="mx-auto max-w-md py-20 text-center" role="status">
+			<p class="text-lg text-zinc-300">The downloads folder can't be opened right now.</p>
+			<p class="mt-2 text-sm leading-relaxed text-zinc-500">
+				If it's on an external or network disk, connect it and come back. Or choose another folder with Change folder.
+			</p>
+		</div>
+	{:else if empty && !data.downloads.length}
 		<div class="mx-auto max-w-md py-20 text-center">
 			<p class="text-lg text-zinc-300">Nothing downloaded yet.</p>
 			<p class="mt-2 text-sm leading-relaxed text-zinc-500">
@@ -57,7 +89,7 @@
 		</div>
 	{/if}
 
-	{#if library.shows.length}
+	{#if library?.shows.length}
 		<section class="mt-10">
 			<h2 class="mb-3 text-xl text-zinc-100">TV Shows</h2>
 			<div class="grid grid-cols-3 gap-3 sm:grid-cols-4 sm:gap-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
@@ -74,7 +106,7 @@
 		</section>
 	{/if}
 
-	{#if library.movies.length}
+	{#if library?.movies.length}
 		<section class="mt-10">
 			<h2 class="mb-3 text-xl text-zinc-100">Movies</h2>
 			<div class="grid grid-cols-3 gap-3 sm:grid-cols-4 sm:gap-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
@@ -92,7 +124,7 @@
 		</section>
 	{/if}
 
-	{#if library.archives.length}
+	{#if library?.archives.length}
 		<section class="mt-10 max-w-3xl">
 			<h2 class="text-xl text-zinc-100">To unzip</h2>
 			<p class="mt-1 mb-3 text-sm text-zinc-500">Unzip these where they are, and what's inside will show up above.</p>
@@ -107,7 +139,7 @@
 		</section>
 	{/if}
 
-	{#if library.truncated}
+	{#if library?.truncated}
 		<p class="mt-10 text-sm text-zinc-500">
 			This folder holds a lot more than videos, so not all of it is listed. Pick a folder just for Streamer in Settings.
 		</p>

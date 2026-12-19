@@ -1,5 +1,6 @@
 import { error } from '@sveltejs/kit';
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { Readable } from 'node:stream';
 import { IMAGE, inLibrary, libraryFolder, VIDEO } from '$lib/server/library';
@@ -32,9 +33,10 @@ export const GET: RequestHandler = async ({ url, request, locals }) => {
 
 	let size: number;
 	try {
-		const stat = statSync(full);
-		if (!stat.isFile()) throw new Error();
-		size = stat.size;
+		// Not synchronously: the library is often on a disk that has to wake up first
+		const info = await stat(full);
+		if (!info.isFile()) throw new Error();
+		size = info.size;
 	} catch {
 		error(404, 'Not in the library');
 	}

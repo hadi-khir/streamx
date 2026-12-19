@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tmdbFallback } from '$lib/images';
+	import { posterAt, tmdbFallback } from '$lib/images';
 	import { displayName, yearIn } from '$lib/titles';
 	import TitleCard from '$lib/components/TitleCard.svelte';
 
@@ -42,7 +42,11 @@
 		image;
 		errors = 0;
 	});
-	const src = $derived(errors === 0 ? image : errors === 1 ? tmdbFallback(image) : null);
+	// Posters are asked for at card size. If that size isn't there, the original is tried
+	// before falling back.
+	const sized = $derived(landscape || contain ? image : posterAt(image, 'w342'));
+	const candidates = $derived([...new Set([sized, image, tmdbFallback(image)].filter((u): u is string => !!u))]);
+	const src = $derived(candidates[errors] ?? null);
 	const fit = $derived(contain || landscape);
 	const name = $derived(displayName(title));
 	const showCaption = $derived(caption ?? (!!src || !!subtitle || !!badge || rank > 0));
@@ -62,6 +66,7 @@
 					{src}
 					alt=""
 					loading="lazy"
+					decoding="async"
 					onerror={() => (errors += 1)}
 					class="h-full w-full {fit ? 'object-contain p-4' : 'object-cover'}"
 				/>

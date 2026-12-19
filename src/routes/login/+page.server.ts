@@ -19,7 +19,7 @@ export const actions: Actions = {
 
 		const token = auth.generateSessionToken();
 		const session = auth.createSession(token, user.id);
-		auth.setSessionTokenCookie(event, token, session.expiresAt);
+		auth.setSessionTokenCookie(event, token);
 
 		const target = event.url.searchParams.get('redirect');
 		redirect(303, target?.startsWith('/') ? target : '/');

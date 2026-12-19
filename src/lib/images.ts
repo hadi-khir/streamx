@@ -16,3 +16,16 @@ export function tmdbFallback(url: string | null | undefined): string | null {
 		return null;
 	}
 }
+
+const TMDB_SIZED = /^(https:\/\/image\.tmdb\.org\/t\/p\/)[^/]+(\/[^/?#]+)$/;
+
+/**
+ * Catalog artwork is nearly all TMDB posters at 600x900, shown in cards a
+ * quarter of that size. Asking TMDB for the size that fits makes a grid of
+ * them a fraction of the download. Anything that isn't a TMDB image is left alone.
+ */
+export function posterAt(url: string | null | undefined, size: 'w185' | 'w342' | 'w500'): string | null {
+	if (!url) return null;
+	const m = url.match(TMDB_SIZED);
+	return m ? `${m[1]}${size}${m[2]}` : url;
+}

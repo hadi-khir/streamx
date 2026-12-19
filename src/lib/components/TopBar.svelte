@@ -2,6 +2,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import Wordmark from '$lib/components/Wordmark.svelte';
+	import { overall, refreshDownloads } from '$lib/downloads.svelte';
 
 	let {
 		user,
@@ -41,6 +42,18 @@
 		scrolled = false;
 	});
 
+	// What's downloading shows on the Downloads link wherever you are
+	$effect(() => {
+		refreshDownloads();
+	});
+	const downloading = $derived(overall());
+	const downloadsTitle = $derived(
+		!downloading.active
+			? undefined
+			: `${downloading.active} download${downloading.active === 1 ? '' : 's'} ${downloading.paused ? 'waiting' : 'under way'} · ${Math.round(downloading.fraction * 100)}%`
+	);
+	const RING = 2 * Math.PI * 6;
+
 	let searchOpen = $state(false);
 	let query = $state('');
 	let searchInput: HTMLInputElement | undefined = $state();
@@ -73,6 +86,15 @@
 		}, 400);
 	}
 
+	/** "/" goes to search from anywhere, as long as you're not already typing somewhere. */
+	function onKey(e: KeyboardEvent) {
+		if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+		const target = e.target as HTMLElement | null;
+		if (target?.closest('input, textarea, select, [contenteditable]')) return;
+		e.preventDefault();
+		openSearch();
+	}
+
 	function closeMenus(e: MouseEvent) {
 		const t = e.target as HTMLElement;
 		if (!t.closest('[data-menu]')) {
@@ -83,7 +105,7 @@
 	}
 </script>
 
-<svelte:window onclick={closeMenus} />
+<svelte:window onclick={closeMenus} onkeydown={onKey} />
 
 <header
 	class="gutter fixed inset-x-0 top-0 z-40 flex h-16 items-center gap-4 transition-colors duration-500 lg:gap-10
@@ -96,11 +118,30 @@
 	<!-- Desktop: the links inline -->
 	<nav class="hidden items-center gap-5 md:flex">
 		{#each links as link (link.href)}
+			{@const busy = link.href === '/downloads' && downloading.active > 0}
 			<a
 				href={link.href}
-				class="border-b py-1 text-sm transition-colors {active(link.href) ? 'border-accent text-white' : 'border-transparent text-zinc-300 hover:text-white'}"
+				title={busy ? downloadsTitle : undefined}
+				class="flex items-center gap-1.5 border-b py-1 text-sm transition-colors {active(link.href) ? 'border-accent text-white' : 'border-transparent text-zinc-300 hover:text-white'}"
 			>
 				{link.label}
+				{#if busy}
+					<svg class="h-4 w-4 {downloading.paused ? 'text-zinc-400' : 'text-accent'}" viewBox="0 0 16 16" fill="none" role="img" aria-label={downloadsTitle}>
+						<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity=".25" stroke-width="2" />
+						<circle
+							cx="8"
+							cy="8"
+							r="6"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+							stroke-dasharray={RING}
+							stroke-dashoffset={RING * (1 - Math.max(0.04, downloading.fraction))}
+							transform="rotate(-90 8 8)"
+							class="transition-[stroke-dashoffset] duration-700"
+						/>
+					</svg>
+				{/if}
 			</a>
 		{/each}
 	</nav>
@@ -117,9 +158,12 @@
 					<a
 						href={link.href}
 						onclick={() => (browseOpen = false)}
-						class="block px-4 py-2 text-sm {active(link.href) ? 'font-semibold text-white' : 'text-zinc-400'}"
+						class="flex items-center justify-between px-4 py-2 text-sm {active(link.href) ? 'font-semibold text-white' : 'text-zinc-400'}"
 					>
 						{link.label}
+						{#if link.href === '/downloads' && downloading.active > 0}
+							<span class="text-xs font-normal tabular-nums {downloading.paused ? 'text-zinc-500' : 'text-accent'}">{Math.round(downloading.fraction * 100)}%</span>
+						{/if}
 					</a>
 				{/each}
 			</div>
@@ -142,7 +186,7 @@
 				type="button"
 				onclick={openSearch}
 				class="p-1.5 text-white"
-				title="Search"
+				title="Search (/)"
 				aria-label="Search"
 			>
 				<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">

@@ -65,22 +65,3 @@ export function episodeLabel(ep: { season: number | null; episode: number | null
 	if (ep.episode != null) return `Episode ${ep.episode}`;
 	return '';
 }
-
-export type DownloadBody = { connectionId: number; poster?: string | null } & (
-	| { kind: 'movie'; streamId: number; name: string; ext: string | null; year?: string | null }
-	| { kind: 'episode'; seriesId: number; episodeId: number }
-	| { kind: 'season'; seriesId: number; season: string }
-	| { kind: 'series'; seriesId: number }
-);
-
-/** Queues a download into the library folder; the Downloads page shows how it's going. */
-export async function requestDownload(body: DownloadBody): Promise<{ ok: true } | { ok: false; message: string }> {
-	const res = await fetch('/api/downloads', {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify(body)
-	}).catch(() => null);
-	const result = await res?.json().catch(() => null);
-	if (result?.ok) return { ok: true };
-	return { ok: false, message: result?.message ?? "Couldn't start the download. Try again in a moment." };
-}

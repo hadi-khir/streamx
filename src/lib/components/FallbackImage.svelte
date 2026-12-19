@@ -23,7 +23,7 @@
 </script>
 
 {#if idx < list.length}
-	<img src={list[idx]} {alt} loading="lazy" class={imgClass} onerror={() => (idx += 1)} />
+	<img src={list[idx]} {alt} loading="lazy" decoding="async" class={imgClass} onerror={() => (idx += 1)} />
 {:else if fallback}
 	{@render fallback()}
 {/if}

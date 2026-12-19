@@ -108,7 +108,7 @@ export const actions: Actions = {
 		// The server's working folder means nothing to the person typing
 		if (!isAbsolute(expanded)) return fail(400, { folderError: 'Give the full path to a folder, starting from the top.' });
 		const folder = resolve(expanded);
-		const problem = prepareFolder(folder);
+		const problem = await prepareFolder(folder);
 		if (problem) return fail(400, { folderError: problem });
 		setLibraryFolder(locals.user!.id, folder);
 		return { folderSuccess: `Downloads now go to ${folder}. Anything in the old folder stays there.` };

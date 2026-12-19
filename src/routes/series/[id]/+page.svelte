@@ -3,8 +3,9 @@
 	import FallbackImage from '$lib/components/FallbackImage.svelte';
 	import { tmdbFallback } from '$lib/images';
 	import { episodeWatchUrl, type EpisodeLink } from '$lib/episodes';
-	import { requestDownload, type DownloadBody } from '$lib/library';
+	import { downloadLabel, requestDownload, statusOf, type DownloadBody, type TitleStatus } from '$lib/downloads.svelte';
 	import Billboard from '$lib/components/Billboard.svelte';
+	import DownloadState from '$lib/components/DownloadState.svelte';
 	import MediaCard from '$lib/components/MediaCard.svelte';
 	import TitleCard from '$lib/components/TitleCard.svelte';
 	import VersionPicker from '$lib/components/VersionPicker.svelte';
@@ -51,8 +52,34 @@
 	const downloadSeries = () => download(showName, { kind: 'series', connectionId: data.connId, seriesId: data.seriesId });
 	const downloadSeason = () =>
 		download(`Season ${selectedSeason}`, { kind: 'season', connectionId: data.connId, seriesId: data.seriesId, season: selectedSeason });
-	const downloadEpisode = (ep: { id: number; num: number }) =>
-		download(`Episode ${ep.num}`, { kind: 'episode', connectionId: data.connId, seriesId: data.seriesId, episodeId: ep.id });
+	const downloadEpisode = (ep: { id: number; num: number }) => {
+		// Under way or done: Downloads is where to watch it, or stop it
+		const status = episodeStatus(ep.id);
+		if (status && status.state !== 'failed') return goto('/downloads');
+		return download(`Episode ${ep.num}`, { kind: 'episode', connectionId: data.connId, seriesId: data.seriesId, episodeId: ep.id });
+	};
+
+	/** How an episode's download is going, or that it's already in the library from before. */
+	function episodeStatus(id: number): TitleStatus | null {
+		return statusOf(data.connId, 'series', id) ?? (data.downloaded[id] ? { state: 'done', fraction: 1 } : null);
+	}
+
+	// The season as a whole: how many of its episodes are in, and whether more are coming
+	const seasonProgress = $derived.by(() => {
+		const statuses = (season?.episodes ?? []).map((ep) => episodeStatus(ep.id));
+		const done = statuses.filter((s) => s?.state === 'done').length;
+		const coming = statuses.filter((s) => s && s.state !== 'done' && s.state !== 'failed').length;
+		return { total: statuses.length, done, coming };
+	});
+	const seasonLabel = $derived(
+		seasonProgress.coming
+			? `Downloading · ${seasonProgress.done} of ${seasonProgress.total}`
+			: seasonProgress.total && seasonProgress.done === seasonProgress.total
+				? 'Season downloaded'
+				: seasonProgress.done
+					? `Download the rest · ${seasonProgress.done} of ${seasonProgress.total}`
+					: 'Download season'
+	);
 
 	/** Jump to a random episode across every season. */
 	function playRandomEpisode() {
@@ -182,16 +209,23 @@
 				<span class="text-sm text-zinc-400">Season {data.seasons[0].season}</span>
 			{/if}
 			{#if data.seasons.length}
+				{@const complete = seasonProgress.total > 0 && seasonProgress.done === seasonProgress.total}
 				<button
-					onclick={downloadSeason}
+					onclick={() => (complete || seasonProgress.coming ? goto('/downloads') : downloadSeason())}
 					disabled={downloading}
-					class="ml-auto flex shrink-0 items-center gap-2 rounded-full border border-white/15 px-3 py-2 text-sm text-zinc-200 transition-colors hover:border-accent hover:text-accent disabled:opacity-50 sm:ml-0"
-					title="Download every episode of this season"
+					class="ml-auto flex shrink-0 items-center gap-2 rounded-full border px-3 py-2 text-sm transition-colors hover:border-accent hover:text-accent disabled:opacity-50 sm:ml-0
+						{complete || seasonProgress.coming ? 'border-accent/50 text-accent' : 'border-white/15 text-zinc-200'}"
+					title={complete || seasonProgress.coming ? `${seasonLabel}: see Downloads` : 'Download every episode of this season'}
 				>
-					<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
-						<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
-					</svg>
-					<span class="hidden sm:inline">Download season</span>
+					<DownloadState
+						class="h-4 w-4"
+						status={complete
+							? { state: 'done', fraction: 1 }
+							: seasonProgress.coming
+								? { state: 'downloading', fraction: seasonProgress.done / seasonProgress.total }
+								: null}
+					/>
+					<span class="hidden tabular-nums sm:inline">{seasonLabel}</span>
 				</button>
 			{/if}
 		</div>
@@ -217,6 +251,7 @@
 			<ol>
 				{#each season?.episodes ?? [] as ep (ep.id)}
 					{@const current = data.upNext?.started && data.upNext.episode.id === ep.id}
+					{@const status = episodeStatus(ep.id)}
 					<li
 						aria-current={current ? 'true' : undefined}
 						class="group/ep flex items-center gap-2 border-b border-white/10 sm:gap-4 {current ? 'bg-surface-800 shadow-[inset_3px_0_0_var(--color-accent)]' : ''}"
@@ -237,7 +272,12 @@
 										<svg class="ml-0.5 h-4 w-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>
 									</span>
 								</span>
-								{#if ep.progressPct > 0}
+								{#if ep.progressPct >= 0.95}
+									<span class="absolute right-1.5 bottom-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-accent" title="Watched">
+										<svg class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>
+										<span class="sr-only">Watched</span>
+									</span>
+								{:else if ep.progressPct > 0}
 									<div class="absolute inset-x-0 bottom-0 h-1 bg-zinc-600/90">
 										<div class="h-full bg-accent" style="width: {ep.progressPct * 100}%"></div>
 									</div>
@@ -252,7 +292,13 @@
 										<span class="sm:hidden">{ep.num}. </span>{episodeTitle(ep.title)}
 									</p>
 									{#if ep.durationSecs}
-										<span class="shrink-0 text-sm text-zinc-400">{fmtDuration(ep.durationSecs)}</span>
+										<span class="shrink-0 text-sm text-zinc-400 tabular-nums">
+											{#if ep.progressPct > 0.02 && ep.progressPct < 0.95}
+												{fmtDuration(Math.max(60, ep.durationSecs * (1 - ep.progressPct)))} left
+											{:else}
+												{fmtDuration(ep.durationSecs)}
+											{/if}
+										</span>
 									{/if}
 								</div>
 								{#if ep.plot}
@@ -264,12 +310,10 @@
 							onclick={() => downloadEpisode(ep)}
 							disabled={downloading}
 							class="shrink-0 rounded-full p-2 text-zinc-500 transition-colors hover:bg-surface-800 hover:text-white disabled:opacity-50"
-							title="Download this episode"
-							aria-label="Download episode {ep.num}"
+							title={downloadLabel(status, 'this episode')}
+							aria-label="Episode {ep.num}: {downloadLabel(status, 'this episode')}"
 						>
-							<svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
-								<path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" />
-							</svg>
+							<DownloadState {status} />
 						</button>
 					</li>
 				{/each}

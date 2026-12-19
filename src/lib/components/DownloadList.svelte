@@ -1,36 +1,32 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { invalidate } from '$app/navigation';
 	import { formatBytes } from '$lib/library';
+	import { downloads as shared, isBusy as busy, refreshDownloads, seedDownloads } from '$lib/downloads.svelte';
 	import type { DownloadView } from '$lib/server/downloads';
 
 	let { downloads: initial }: { downloads: DownloadView[] } = $props();
 
-	let downloads = $state<DownloadView[]>([]);
+	// The list is followed in one place for the whole app; this starts from what the page was served
 	$effect(() => {
-		downloads = initial;
+		const served = initial;
+		untrack(() => seedDownloads(served));
 	});
+	const downloads = $derived(shared.loaded ? shared.list : initial);
 
-	const busy = (d: DownloadView) => d.status === 'queued' || d.status === 'downloading' || d.status === 'paused';
-	const anyBusy = $derived(downloads.some(busy));
-
-	// While anything's downloading, follow it; each finished file appears in the library below
+	// Each file that finishes appears in the library below
+	const arrivals = $derived(downloads.reduce((sum, d) => sum + d.filesDone, 0) + downloads.length * 1000);
+	let seen: number | null = null;
 	$effect(() => {
-		if (!anyBusy) return;
-		const timer = setInterval(async () => {
-			const res = await fetch('/api/downloads').catch(() => null);
-			if (!res?.ok) return;
-			const next: DownloadView[] = (await res.json()).downloads;
-			const finished = (list: DownloadView[]) => list.reduce((sum, d) => sum + d.filesDone, 0);
-			const arrived = finished(next) !== finished(downloads) || next.length !== downloads.length;
-			downloads = next;
-			if (arrived) invalidate('app:library');
-		}, 1500);
-		return () => clearInterval(timer);
+		const now = arrivals;
+		if (seen != null && seen !== now) invalidate('app:library');
+		seen = now;
 	});
 
 	async function cancel(d: DownloadView) {
-		downloads = downloads.filter((x) => x.id !== d.id);
+		shared.list = shared.list.filter((x) => x.id !== d.id);
 		await fetch(`/api/downloads/${d.id}`, { method: 'DELETE' }).catch(() => null);
+		await refreshDownloads();
 		invalidate('app:library');
 	}
 

@@ -1,9 +1,9 @@
 import { desc, eq } from 'drizzle-orm';
 import { db } from '$lib/server/db';
 import { connections, favorites, watchProgress } from '$lib/server/db/schema';
-import { findItem, genreWords, getCatalog, titleIndex, type Catalog, type CatalogItem } from '$lib/server/catalog';
+import { factsOf, findItem, genreWords, getCatalog, titleIndex, type Catalog, type CatalogItem } from '$lib/server/catalog';
 import type { XtreamConn } from '$lib/server/xtream';
-import { isPlayableTitle, titleKey } from '$lib/server/popular';
+import { titleKey } from '$lib/server/popular';
 import { lookup, recommendations, trending, type TmdbTitle } from '$lib/server/tmdb';
 import { hiddenFilter, hiddenOnProvider } from '$lib/server/hidden';
 
@@ -116,6 +116,11 @@ function rarity(catalog: Catalog) {
 	return idf;
 }
 
+/** Works the rarity table out ahead of the first row that needs it. */
+export function prepareRarity(catalog: Catalog) {
+	rarity(catalog);
+}
+
 interface Viewing {
 	kind: 'movie' | 'series';
 	id: number;
@@ -195,7 +200,8 @@ export function buildTaste(userId: string, serverUrl: string, catalog: Catalog):
 		.orderBy(desc(watchProgress.updatedAt))
 		.limit(400)
 		.all()
-		.filter((r) => sameProvider.has(r.connectionId) && r.streamType !== 'live');
+		// A row that never got past zero was opened, not watched: it says nothing about taste
+		.filter((r) => sameProvider.has(r.connectionId) && r.streamType !== 'live' && r.position > 0);
 
 	// One entry per title: a show's episodes pool into the show
 	const titles = new Map<string, Viewing>();
@@ -407,12 +413,13 @@ function freshness(item: CatalogItem, now: number): number {
 }
 
 function eligible(item: CatalogItem, taste: Taste | null, englishOnly: boolean): boolean {
-	if (!item.image || !isPlayableTitle(item.name)) return false;
+	if (!item.image) return false;
 	if (englishOnly && !item.en) return false;
+	const known = factsOf(item);
+	if (!known.playable) return false;
 	if (taste) {
-		if (taste.seenIds.has(`${item.kind}:${item.id}`)) return false;
-		const tk = titleKey(item.name);
-		if (tk && taste.seenTitles.has(tk)) return false;
+		if (taste.seenIds.has(known.key)) return false;
+		if (known.title && taste.seenTitles.has(known.title)) return false;
 	}
 	return true;
 }
@@ -442,31 +449,47 @@ function diversify(scored: { item: CatalogItem; score: number }[], limit: number
 	}
 	const out: CatalogItem[] = [];
 	const titles = new Set<string>();
-	while (out.length < limit && pool.length) {
+	// How much each candidate resembles the row so far, kept up as the row grows
+	// rather than added up again for every candidate on every pick
+	const crowding = new Float64Array(pool.length);
+	const gone = new Uint8Array(pool.length);
+	while (out.length < limit) {
 		let best = -1;
 		let bestScore = -Infinity;
 		for (let i = 0; i < pool.length; i++) {
+			if (gone[i]) continue;
 			// The more of the row it resembles, the more it costs
-			let crowding = 0;
-			for (const chosen of out) crowding += overlap(pool[i].item, chosen);
-			const s = pool[i].score * Math.pow(spread, crowding);
+			const s = pool[i].score * Math.pow(spread, crowding[i]);
 			if (s > bestScore) {
 				bestScore = s;
 				best = i;
 			}
 		}
-		const [{ item }] = pool.splice(best, 1);
-		const tk = titleKey(item.name);
+		if (best < 0) break;
+		gone[best] = 1;
+		const { item } = pool[best];
+		const tk = factsOf(item).title;
 		if (tk && titles.has(tk)) continue;
 		if (tk) titles.add(tk);
 		out.push(item);
+		for (let i = 0; i < pool.length; i++) {
+			if (!gone[i]) crowding[i] += overlap(pool[i].item, item);
+		}
 	}
 	return out;
 }
 
+const taggedEnglish = new WeakMap<Catalog, boolean>();
+
 function englishOnly(catalog: Catalog): boolean {
 	// Providers that tag no language would otherwise have nothing to suggest
-	return catalog.items.some((i) => i.en);
+	let tagged = taggedEnglish.get(catalog);
+	if (tagged == null) {
+		tagged = catalog.items.some((i) => i.en);
+		// A catalog still being built gains titles; a finished one doesn't
+		if (catalog.complete) taggedEnglish.set(catalog, tagged);
+	}
+	return tagged;
 }
 
 /** "Picked for you": the whole catalog against your taste and your audiences. */
@@ -478,7 +501,7 @@ export async function topPicks(catalog: Catalog, taste: Taste, limit = 20): Prom
 	const now = Date.now();
 	const scored = [];
 	for (const item of catalog.items) {
-		const key = `${item.kind}:${item.id}`;
+		const key = factsOf(item).key;
 		const audienceScore = audience.scores.get(key) ?? 0;
 		const content = contentMatch(item, taste, catalog);
 		// Nothing points at it and nothing about it matches: not a pick
@@ -501,22 +524,21 @@ export async function topPicks(catalog: Catalog, taste: Taste, limit = 20): Prom
 
 function jaccard(a: string[], b: string[]): number {
 	if (!a.length || !b.length) return 0;
-	const set = new Set(a);
+	// A handful of genres each: scanning beats building a set, a hundred thousand times over
 	let both = 0;
-	for (const x of b) if (set.has(x)) both++;
+	for (const x of b) if (a.includes(x)) both++;
 	return both / (a.length + b.length - both);
 }
 
 /** Jaccard where a shared rare feature counts for more than a shared common one. */
 function rareOverlap(a: string[], b: string[], idf: Map<string, number>): number {
 	if (!a.length || !b.length) return 0;
-	const inA = new Set(a);
 	let both = 0;
 	let either = 0;
 	for (const x of a) either += idf.get(x) ?? 0;
 	for (const x of b) {
 		const rare = idf.get(x) ?? 0;
-		if (inA.has(x)) both += rare;
+		if (a.includes(x)) both += rare;
 		else either += rare;
 	}
 	return either > 0 ? both / either : 0;
@@ -534,8 +556,8 @@ function matchTitles(catalog: Catalog, titles: TmdbTitle[], en: boolean, taste: 
 		const match =
 			candidates.find((c) => c.kind === kind && t.year && c.year === Number(t.year) && eligible(c, taste, en)) ??
 			candidates.find((c) => c.kind === kind && eligible(c, taste, en));
-		if (!match || used.has(`${match.kind}:${match.id}`)) continue;
-		used.add(`${match.kind}:${match.id}`);
+		if (!match || used.has(factsOf(match).key)) continue;
+		used.add(factsOf(match).key);
 		out.push(match);
 	}
 	return out;
@@ -561,21 +583,21 @@ export async function similarTo(
 	const info = await lookup(type, anchor.name).catch(() => null);
 	if (info?.id) {
 		const recs = await recommendations(type, info.id).catch(() => []);
-		fromTmdb = matchTitles(catalog, recs, en, taste).filter((i) => !exclude(i) && titleKey(i.name) !== anchorKey);
+		fromTmdb = matchTitles(catalog, recs, en, taste).filter((i) => !exclude(i) && factsOf(i).title !== anchorKey);
 	}
 
 	const now = Date.now();
 	const idf = rarity(catalog);
-	const taken = new Set(fromTmdb.map((i) => `${i.kind}:${i.id}`));
+	const taken = new Set(fromTmdb.map((i) => factsOf(i).key));
 	const scored = [];
 	for (const item of catalog.items) {
-		if (exclude(item) || taken.has(`${item.kind}:${item.id}`)) continue;
+		if (exclude(item) || taken.has(factsOf(item).key)) continue;
 		const sameCat = item.cat === anchor.cat ? 1 : 0;
 		const genre = rareOverlap(anchor.genres, item.genres, idf.genres);
 		const cast = rareOverlap(anchor.people ?? [], item.people ?? [], idf.people);
 		if (!sameCat && genre === 0 && cast === 0) continue;
 		if (!eligible(item, taste, en)) continue;
-		if (titleKey(item.name) === anchorKey) continue;
+		if (factsOf(item).title === anchorKey) continue;
 		const score =
 			0.15 * sameCat +
 			0.5 * genre +
@@ -626,14 +648,14 @@ export function genreRow(catalog: Catalog, taste: Taste, skip: Set<string>, limi
 	const now = Date.now();
 	for (const genre of ranked.slice(0, 3)) {
 		const scored = catalog.items
-			.filter((i) => i.genres.includes(genre) && !skip.has(`${i.kind}:${i.id}`) && eligible(i, taste, en))
+			.filter((i) => i.genres.includes(genre) && !skip.has(factsOf(i).key) && eligible(i, taste, en))
 			.map((item) => ({
 				item,
 				score:
 					0.5 * quality(item) +
 					0.2 * freshness(item, now) +
 					0.3 * Math.max(0, contentMatch(item, taste, catalog)) +
-					0.03 * dailyJitter(taste.rotation, `${item.kind}:${item.id}`)
+					0.03 * dailyJitter(taste.rotation, factsOf(item).key)
 			}));
 		const picks = diversify(scored, limit).map(toPick);
 		if (picks.length >= 8) return { genre, picks };

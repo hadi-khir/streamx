@@ -1,6 +1,7 @@
 import { requireConnection } from '$lib/server/connections';
 import { withPins } from '$lib/server/pins';
-import { getVodCategories, getVodStreams } from '$lib/server/xtream';
+import { browseTitles } from '$lib/server/browse';
+import { getVodCategories } from '$lib/server/xtream';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -11,32 +12,12 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	try {
 		rawCategories = await getVodCategories(conn);
 	} catch {
-		// page shows loadError from the streams call instead
+		// The listing below says what went wrong
 	}
 	const categories = withPins(user.id, conn.id, 'vod', rawCategories);
 
 	const selected = url.searchParams.get('cat') ?? categories[0]?.id ?? 'all';
+	const { items, total, loadError } = await browseTitles(conn, 'movie', selected);
 
-	let movies: {
-		stream_id: number;
-		name: string;
-		stream_icon: string;
-		rating: string | null;
-		ext: string;
-	}[] = [];
-	let loadError = '';
-	try {
-		const list = await getVodStreams(conn, selected === 'all' ? null : selected);
-		movies = (list ?? []).map((m) => ({
-			stream_id: m.stream_id,
-			name: m.name,
-			stream_icon: m.stream_icon,
-			rating: m.rating ? String(m.rating) : null,
-			ext: m.container_extension
-		}));
-	} catch (e) {
-		loadError = e instanceof Error ? e.message : 'Failed to load movies';
-	}
-
-	return { connId: conn.id, categories, selected, movies, loadError };
+	return { connId: conn.id, categories, selected, items, total, loadError };
 };

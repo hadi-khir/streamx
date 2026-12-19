@@ -1,14 +1,15 @@
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, count, desc, eq, gt, inArray, isNull, max, or } from 'drizzle-orm';
 import { db } from '$lib/server/db';
 import {
 	connections,
 	favorites,
+	hiddenTitles,
 	watchProgress,
 	type Connection,
 	type WatchProgress
 } from '$lib/server/db/schema';
 import { getConnection, listConnections } from '$lib/server/connections';
-import { getSeriesInfo } from '$lib/server/xtream';
+import { getAllLiveStreams, getSeriesInfo } from '$lib/server/xtream';
 import { withPins } from '$lib/server/pins';
 import {
 	getLiveCategories,
@@ -200,7 +201,13 @@ function recentlyWatched(userId: string): RecentEntry[] {
 	const rows = db
 		.select()
 		.from(watchProgress)
-		.where(eq(watchProgress.userId, userId))
+		// Films and episodes that never got past zero were opened, not watched
+		.where(
+			and(
+				eq(watchProgress.userId, userId),
+				or(eq(watchProgress.streamType, 'live'), gt(watchProgress.position, 0))
+			)
+		)
 		.orderBy(desc(watchProgress.updatedAt))
 		.limit(80)
 		.all();
@@ -413,21 +420,6 @@ export interface Hero extends Pick {
 	reason: string;
 }
 
-interface Personal {
-	catalog: Catalog;
-	taste: Taste;
-}
-
-async function personal(userId: string, conn: Connection): Promise<Personal | null> {
-	try {
-		const catalog = await getCatalog(conn, CATALOG_WAIT);
-		return { catalog, taste: buildTaste(userId, conn.serverUrl, catalog) };
-	} catch (e) {
-		console.error('Recommendations unavailable:', e);
-		return null;
-	}
-}
-
 const GENRE_TITLES: Record<string, string> = {
 	'sci-fi': 'Sci-Fi',
 	family: 'Family',
@@ -440,14 +432,23 @@ function genreTitle(genre: string): string {
 	return GENRE_TITLES[genre] ?? genre.charAt(0).toUpperCase() + genre.slice(1);
 }
 
+/** Everything on the home page that is worked out from the catalog and your history. */
+interface Suggestions {
+	catalog: Catalog;
+	/** Top picks, a "because you watched" per recent title, and your strongest genre */
+	rows: Row[];
+	trending: Pick[];
+	fresh: Pick[];
+	/** The first few top picks, for the billboard */
+	lead: Pick[];
+}
+
 /**
  * The personal rows: top picks, a "because you watched" per recent title,
  * and your strongest genre. Each title appears in one of them only.
  */
-async function personalRows(ctx: Promise<Personal | null>): Promise<Row[]> {
-	const p = await ctx;
-	if (!p || !p.taste.anchors.length) return [];
-	const { catalog, taste } = p;
+async function personalRows(catalog: Catalog, taste: Taste, picked: Pick[]): Promise<Row[]> {
+	if (!taste.anchors.length) return [];
 	const rows: Row[] = [];
 	const shown = new Set<string>();
 	const fresh = (items: Pick[], min: number) => {
@@ -457,7 +458,7 @@ async function personalRows(ctx: Promise<Personal | null>): Promise<Row[]> {
 		return out;
 	};
 
-	const picks = fresh(await topPicks(catalog, taste, 24), 6);
+	const picks = fresh(picked, 6);
 	if (picks) rows.push({ title: 'Picked for you', items: picks });
 
 	// A few of the titles you liked most seed a row each
@@ -476,31 +477,79 @@ async function personalRows(ctx: Promise<Personal | null>): Promise<Row[]> {
 	return rows;
 }
 
-async function trendingRow(ctx: Promise<Personal | null>): Promise<Pick[]> {
-	const p = await ctx;
-	return p ? trendingNow(p.catalog, p.taste, 20) : [];
+async function suggest(userId: string, conn: Connection, catalog: Catalog): Promise<Suggestions> {
+	const taste = buildTaste(userId, conn.serverUrl, catalog);
+	// Worked out once: the row and the billboard both draw on it
+	const picked = taste.anchors.length ? await topPicks(catalog, taste, 24).catch(() => [] as Pick[]) : [];
+	const [rows, trending] = await Promise.all([
+		personalRows(catalog, taste, picked).catch(() => [] as Row[]),
+		trendingNow(catalog, taste, 20).catch(() => [] as Pick[])
+	]);
+	return { catalog, rows, trending, fresh: newArrivals(catalog, taste, 20), lead: picked.slice(0, 5) };
 }
 
-async function newRow(ctx: Promise<Personal | null>): Promise<Pick[]> {
-	const p = await ctx;
-	return p ? newArrivals(p.catalog, p.taste, 20) : [];
+// Each of these rows is a pass or more over the whole catalog, which for a big
+// provider is a noticeable fraction of a second with the server answering nobody
+// else. They only change when your history, your list or the catalog does, so
+// they're kept until one of those moves (or the day's rotation comes round).
+const KEEP_SUGGESTIONS = 10 * 60 * 1000;
+const kept = new Map<string, { stamp: string; at: number; value: Promise<Suggestions | null> }>();
+
+const providerOf = (conn: Connection) => conn.serverUrl.replace(/\/+$/, '').toLowerCase();
+
+/** Changes whenever something the suggestions are made from does. */
+function historyStamp(userId: string, catalog: Catalog): string {
+	const watched = db
+		.select({ n: count(), last: max(watchProgress.updatedAt) })
+		.from(watchProgress)
+		.where(and(eq(watchProgress.userId, userId), gt(watchProgress.position, 0)))
+		.get();
+	const listed = db
+		.select({ n: count(), last: max(favorites.createdAt) })
+		.from(favorites)
+		.where(eq(favorites.userId, userId))
+		.get();
+	const hidden = db
+		.select({ n: count(), last: max(hiddenTitles.createdAt) })
+		.from(hiddenTitles)
+		.where(eq(hiddenTitles.userId, userId))
+		.get();
+	const day = Math.floor(Date.now() / (24 * 60 * 60 * 1000));
+	return [catalog.builtAt, catalog.items.length, day, watched?.n, watched?.last, listed?.n, listed?.last, hidden?.n, hidden?.last].join(':');
+}
+
+async function suggestions(userId: string, conn: Connection): Promise<Suggestions | null> {
+	let catalog: Catalog;
+	try {
+		catalog = await getCatalog(conn, CATALOG_WAIT);
+	} catch (e) {
+		console.error('Recommendations unavailable:', e);
+		return null;
+	}
+	const key = `${userId}:${providerOf(conn)}`;
+	const stamp = historyStamp(userId, catalog);
+	const recent = kept.get(key);
+	if (recent && recent.stamp === stamp && Date.now() - recent.at < KEEP_SUGGESTIONS) return recent.value;
+
+	const value = suggest(userId, conn, catalog).catch((e) => {
+		console.error('Recommendations unavailable:', e);
+		if (kept.get(key)?.value === value) kept.delete(key);
+		return null;
+	});
+	// A catalog still being built is a different one a moment later: not worth keeping
+	if (catalog.complete) kept.set(key, { stamp, at: Date.now(), value });
+	return value;
 }
 
 /**
  * The billboard: your top pick, else this week's biggest title the provider
  * has, else the head of the popular shows row — dressed in TMDB artwork.
  */
-async function hero(
-	ctx: Promise<Personal | null>,
-	trendingItems: Promise<Pick[]>,
-	shows: Promise<RowItem[]>
-): Promise<Hero | null> {
-	const p = await ctx;
+async function hero(suggested: Promise<Suggestions | null>, shows: Promise<RowItem[]>): Promise<Hero | null> {
+	const p = await suggested;
 	const candidates: { pick: Pick; reason: string }[] = [];
-	if (p?.taste.anchors.length) {
-		for (const pick of await topPicks(p.catalog, p.taste, 5)) candidates.push({ pick, reason: 'Top pick for you' });
-	}
-	(await trendingItems).slice(0, 5).forEach((pick, i) => candidates.push({ pick, reason: `#${i + 1} trending this week` }));
+	for (const pick of p?.lead ?? []) candidates.push({ pick, reason: 'Top pick for you' });
+	(p?.trending ?? []).slice(0, 5).forEach((pick, i) => candidates.push({ pick, reason: `#${i + 1} trending this week` }));
 	for (const s of (await shows).slice(0, 3)) {
 		candidates.push({ pick: { kind: 'series', id: s.id, name: s.name, image: s.image, rating: s.rating }, reason: 'Popular on Streamer' });
 	}
@@ -560,10 +609,16 @@ export const load: PageServerLoad = ({ locals }) => {
 		};
 	}
 
-	const ctx = personal(user.id, conn);
+	// Never rejects: every row drawn from it is optional
+	const suggested = suggestions(user.id, conn).catch((e) => {
+		console.error('Recommendations unavailable:', e);
+		return null;
+	});
 	const isHidden = hiddenFilter(user.id, conn.serverUrl);
 	const shows = popularShows(user.id, conn, isHidden);
-	const trend = trendingRow(ctx);
+	// Search needs every channel the provider has, and that listing is slow the
+	// first time: start on it now, so it's there by the time anyone searches
+	getAllLiveStreams(conn).catch(() => {});
 
 	return {
 		recents,
@@ -573,10 +628,10 @@ export const load: PageServerLoad = ({ locals }) => {
 		// Streamed: history and favorites render immediately, artwork and
 		// catalog rows fill in
 		seriesArt: seriesArt(user.id, recents),
-		hero: hero(ctx, trend, shows).catch(() => null),
-		personalRows: personalRows(ctx).catch(() => [] as Row[]),
-		trending: trend.catch(() => [] as Pick[]),
-		newArrivals: newRow(ctx).catch(() => [] as Pick[]),
+		hero: hero(suggested, shows).catch(() => null),
+		personalRows: suggested.then((p) => p?.rows ?? []),
+		trending: suggested.then((p) => p?.trending ?? []),
+		newArrivals: suggested.then((p) => p?.fresh ?? []),
 		popularShows: shows,
 		popularMovies: popularMovies(user.id, conn, isHidden),
 		liveChannels: liveChannels(user.id, conn)

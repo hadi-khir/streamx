@@ -10,6 +10,8 @@ import { moreLikeThis } from '$lib/server/recommend';
 import { getCatalog } from '$lib/server/catalog';
 import { versionsOf } from '$lib/server/versions';
 import { episodeWatchUrl } from '$lib/episodes';
+import { downloadedAmong, seriesPlan } from '$lib/server/downloads';
+import { libraryFolder } from '$lib/server/library';
 import type { PageServerLoad } from './$types';
 
 export type Episode = SeriesEpisode & { progressPct: number };
@@ -72,7 +74,8 @@ export const load: PageServerLoad = async ({ params, url, locals }) => {
 	const ordered = seasons.flatMap((s) => s.episodes);
 	let upNext: { episode: Episode; label: string; resume: boolean; started: boolean } | null = null;
 	if (ordered.length) {
-		const last = [...progressRows].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+		// Only episodes that actually played count towards where you are in the show
+		const last = progressRows.filter((r) => r.position > 0).sort((a, b) => b.updatedAt - a.updatedAt)[0];
 		const idx = last ? ordered.findIndex((e) => e.id === last.streamId) : -1;
 		const finished = last && last.duration > 0 && last.position >= last.duration * 0.95;
 		let episode = ordered[0];
@@ -107,6 +110,7 @@ export const load: PageServerLoad = async ({ params, url, locals }) => {
 			)
 			.get() != null;
 
+	const folder = libraryFolder(user.id);
 	return {
 		connId: conn.id,
 		seriesId,
@@ -134,6 +138,8 @@ export const load: PageServerLoad = async ({ params, url, locals }) => {
 		cast: info.cast || null,
 		seasons,
 		providerSeasons,
-		favorited
+		favorited,
+		// Episodes already in the library, by id
+		downloaded: downloadedAmong(user.id, conn, folder, 'series', seriesPlan(seriesId, data, folder).paths)
 	};
 };

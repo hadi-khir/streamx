@@ -1,6 +1,6 @@
 import { DEFAULT_LANGUAGE, languageLabel } from '$lib/languages';
-import { isPlayableTitle, titleKey } from '$lib/server/popular';
-import type { Catalog, CatalogItem } from '$lib/server/catalog';
+import { titleKey } from '$lib/server/popular';
+import { factsOf, type Catalog, type CatalogItem } from '$lib/server/catalog';
 
 /**
  * Providers list a title once per language with no link between the copies, so
@@ -59,7 +59,19 @@ function prefixLanguage(name: string): string | null {
 	return code ? (CODES[code] ?? null) : null;
 }
 
+const languages = new WeakMap<CatalogItem, string>();
+
+/** The language an entry is in. Remembered: it's read from names with regular expressions, title after title. */
 function languageOf(item: CatalogItem, catalog: Catalog): string {
+	let language = languages.get(item);
+	if (language == null) {
+		language = readLanguage(item, catalog);
+		languages.set(item, language);
+	}
+	return language;
+}
+
+function readLanguage(item: CatalogItem, catalog: Catalog): string {
 	const fromName = prefixLanguage(item.name);
 	if (fromName) return fromName;
 	if (item.en) return 'en';
@@ -78,12 +90,24 @@ function is4k(item: CatalogItem, catalog: Catalog): boolean {
 }
 
 /** A title's name without anything that varies between its copies: "PT - Reacher (2022) (US)" → "reacher". */
-function workKey(name: string): string {
+function workKeyOfName(name: string): string {
 	const latin = titleKey(name.replace(/\(\s*[a-z]{2}\s*\)/gi, ' ').replace(/\b(vostfr|vost)\b/gi, ' '));
 	// titleKey only keeps a-z, and two films differing only in Arabic aren't one film
 	const words = name.normalize('NFD').match(/\p{L}+/gu) ?? [];
 	const otherScripts = words.filter((word) => /[^a-z]/i.test(word));
 	return [latin, ...otherScripts].join(' ').trim();
+}
+
+const workKeys = new WeakMap<CatalogItem, string>();
+
+/** The same, remembered: it's asked of every title in the catalog. */
+export function workKey(item: CatalogItem): string {
+	let key = workKeys.get(item);
+	if (key == null) {
+		key = workKeyOfName(item.name);
+		workKeys.set(item, key);
+	}
+	return key;
 }
 
 /**
@@ -132,8 +156,8 @@ function titlesOf(catalog: Catalog): Map<string, CatalogItem[]> {
 
 	const named = new Map<string, CatalogItem[]>();
 	for (const item of catalog.items) {
-		if (!isPlayableTitle(item.name)) continue;
-		const key = workKey(item.name);
+		if (!factsOf(item).playable) continue;
+		const key = workKey(item);
 		if (!key) continue;
 		const grouped = `${item.kind}:${key}`;
 		const entries = named.get(grouped);
@@ -144,7 +168,7 @@ function titlesOf(catalog: Catalog): Map<string, CatalogItem[]> {
 	index = new Map();
 	for (const entries of named.values()) {
 		for (const title of splitByYear(entries, catalog)) {
-			for (const item of title) index.set(`${item.kind}:${item.id}`, title);
+			for (const item of title) index.set(factsOf(item).key, title);
 		}
 	}
 	indexes.set(catalog, index);
@@ -153,7 +177,18 @@ function titlesOf(catalog: Catalog): Map<string, CatalogItem[]> {
 
 /** Every copy of the same title as this one, including itself. */
 export function copiesOf(catalog: Catalog, item: CatalogItem): CatalogItem[] {
-	return titlesOf(catalog).get(`${item.kind}:${item.id}`) ?? [item];
+	return titlesOf(catalog).get(factsOf(item).key) ?? [item];
+}
+
+/** Works out one entry's part of the grouping ahead of time. */
+export function prepareItem(item: CatalogItem, catalog: Catalog) {
+	workKey(item);
+	languageOf(item, catalog);
+}
+
+/** Builds the grouping now rather than on the first page that asks. */
+export function prepareVersions(catalog: Catalog) {
+	titlesOf(catalog);
 }
 
 /** The copy to show someone: their language, falling back to English, the plain one over 4K. */
